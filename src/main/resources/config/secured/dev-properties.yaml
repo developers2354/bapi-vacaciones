@@ -1,0 +1,13 @@
+api:
+  id: "20786252"
+  
+sapi:
+  oracle:
+    host: "internal-mule-nonprod-dlb.coppel.space"
+    port: "443"
+    path: "/dev-sapi-oracle/api/v1"
+  vacaciones:
+    host: "dev-sapi-vacaciones-568q6.internal-ntmv5b.usa-e1.cloudhub.io"
+    port: "443"
+    path: "/api/v1"
+  

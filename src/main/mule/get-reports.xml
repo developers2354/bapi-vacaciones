@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - Reportes de vacaciones (Fase 2). Valida reglas de negocio y orquesta hacia SAPI-Oracle.
+          Pantalla (JSON paginado):
+            GET /api/v1/reports/general?date=&companyId=&directionId=&departmentId=&limit=&offset=
+            GET /api/v1/reports/terminations?employeeNumber=&startDate=&endDate=&limit=&offset=
+          Descarga (archivo completo, binario pass-through):
+            GET /api/v1/reports/general/export?date=&companyId=&directionId=&departmentId=&format=csv|xlsx
+            GET /api/v1/reports/terminations/export?employeeNumber=&startDate=&endDate=&format=csv|xlsx
+
+        Reglas:
+          - general: date obligatoria (YYYY-MM-DD), hoy o anterior (America/Mexico_City).
+          - terminations: número de colaborador O rango de fechas (al menos una), nunca ambos;
+            si vienen las dos fechas, startDate <= endDate.
+          - pantalla: limit 1..reports.maxLimit (default reports.defaultLimit), offset >= 0.
+          - export: format csv (default) o xlsx.
+        Errores de validación → APP:BAD_REQUEST (400) con el detalle en error.description.
+        Autorización (security/portal-authorization.xml): general → REPORTS_READ,
+        terminations → TERMINATIONS_READ; identidad tomada del header x-caller-email que pone xapi.
+    -->
+
+    <!-- ═══ Pantalla ═══ -->
+    <flow name="bapi-get-report-general-flow" doc:id="bapi-report-general-001">
+        <set-variable variableName="reportSapiPath" value="/reports/general" doc:name="Set reportSapiPath" doc:id="bapi-report-general-path-001" />
+        <set-variable variableName="requiredPermission" value="REPORTS_READ" doc:name="Set requiredPermission" doc:id="bapi-report-general-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Portal Permission" doc:id="bapi-report-general-authz-001" />
+        <flow-ref name="bapi-validate-general-filters-subflow" doc:name="Validate General Filters" doc:id="bapi-report-general-validate-001" />
+        <flow-ref name="bapi-call-sapi-report-subflow" doc:name="Call SAPI Report" doc:id="bapi-report-general-call-001" />
+    </flow>
+
+    <flow name="bapi-get-report-terminations-flow" doc:id="bapi-report-term-001">
+        <set-variable variableName="reportSapiPath" value="/reports/terminations" doc:name="Set reportSapiPath" doc:id="bapi-report-term-path-001" />
+        <set-variable variableName="requiredPermission" value="TERMINATIONS_READ" doc:name="Set requiredPermission" doc:id="bapi-report-term-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Portal Permission" doc:id="bapi-report-term-authz-001" />
+        <flow-ref name="bapi-validate-terminations-filters-subflow" doc:name="Validate Terminations Filters" doc:id="bapi-report-term-validate-001" />
+        <flow-ref name="bapi-call-sapi-report-subflow" doc:name="Call SAPI Report" doc:id="bapi-report-term-call-001" />
+    </flow>
+
+    <!-- ═══ Descarga ═══ -->
+    <flow name="bapi-get-report-general-export-flow" doc:id="bapi-report-general-export-001">
+        <set-variable variableName="reportSapiPath" value="/reports/general/export" doc:name="Set reportSapiPath" doc:id="bapi-report-general-export-path-001" />
+        <set-variable variableName="requiredPermission" value="REPORTS_READ" doc:name="Set requiredPermission" doc:id="bapi-report-general-export-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Portal Permission" doc:id="bapi-report-general-export-authz-001" />
+        <flow-ref name="bapi-validate-general-filters-subflow" doc:name="Validate General Filters" doc:id="bapi-report-general-export-validate-001" />
+        <flow-ref name="bapi-call-sapi-export-subflow" doc:name="Call SAPI Export" doc:id="bapi-report-general-export-call-001" />
+    </flow>
+
+    <flow name="bapi-get-report-terminations-export-flow" doc:id="bapi-report-term-export-001">
+        <set-variable variableName="reportSapiPath" value="/reports/terminations/export" doc:name="Set reportSapiPath" doc:id="bapi-report-term-export-path-001" />
+        <set-variable variableName="requiredPermission" value="TERMINATIONS_READ" doc:name="Set requiredPermission" doc:id="bapi-report-term-export-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Portal Permission" doc:id="bapi-report-term-export-authz-001" />
+        <flow-ref name="bapi-validate-terminations-filters-subflow" doc:name="Validate Terminations Filters" doc:id="bapi-report-term-export-validate-001" />
+        <flow-ref name="bapi-call-sapi-export-subflow" doc:name="Call SAPI Export" doc:id="bapi-report-term-export-call-001" />
+    </flow>
+
+    <!-- ═══ Validaciones de filtros (comunes a pantalla y descarga) → vars.reportErrors ═══ -->
+    <sub-flow name="bapi-validate-general-filters-subflow" doc:id="bapi-validate-general-001">
+        <ee:transform doc:name="Validate General Filters" doc:id="bapi-validate-general-tx-001">
+            <ee:variables>
+                <ee:set-variable variableName="reportErrors"><![CDATA[%dw 2.0
+output application/java
+import try from dw::Runtime
+var q = attributes.queryParams
+var today = (now() >> "America/Mexico_City") as Date
+var dateTxt = (q.date default "") as String
+var parsed = try(() -> dateTxt as Date { format: "yyyy-MM-dd" })
+---
+(if (isEmpty(dateTxt)) ["La fecha de corte (date) es obligatoria."]
+ else if (!parsed.success) ["La fecha de corte (date) debe tener formato YYYY-MM-DD."]
+ else if (parsed.result > today) ["La fecha de corte no puede ser posterior a hoy."]
+ else [])]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <sub-flow name="bapi-validate-terminations-filters-subflow" doc:id="bapi-validate-term-001">
+        <ee:transform doc:name="Validate Terminations Filters" doc:id="bapi-validate-term-tx-001">
+            <ee:variables>
+                <ee:set-variable variableName="reportErrors"><![CDATA[%dw 2.0
+output application/java
+import try from dw::Runtime
+var q = attributes.queryParams
+var employee = trim((q.employeeNumber default "") as String)
+var startTxt = (q.startDate default "") as String
+var endTxt   = (q.endDate default "") as String
+var startDt  = try(() -> startTxt as Date { format: "yyyy-MM-dd" })
+var endDt    = try(() -> endTxt as Date { format: "yyyy-MM-dd" })
+// Ojo: en DataWeave "not" tiene MENOR precedencia que and/or; por eso se usan booleanos con nombre.
+var hasEmployee  = !isEmpty(employee)
+var hasStart     = !isEmpty(startTxt)
+var hasEnd       = !isEmpty(endTxt)
+var hasDates     = hasStart or hasEnd
+var employeeOk   = employee matches /^\d+$/
+var startOk      = hasStart and startDt.success
+var endOk        = hasEnd and endDt.success
+---
+(if (!hasEmployee and !hasDates) ["Indica el número del colaborador o un rango de fechas de baja."] else [])
+++ (if (hasEmployee and hasDates) ["Filtra por número del colaborador o por fechas, no por ambos."] else [])
+++ (if (hasEmployee and !employeeOk) ["El número del colaborador debe ser numérico."] else [])
+++ (if (hasStart and !startDt.success) ["La fecha inicial (startDate) debe tener formato YYYY-MM-DD."] else [])
+++ (if (hasEnd and !endDt.success) ["La fecha final (endDate) debe tener formato YYYY-MM-DD."] else [])
+++ (if (startOk and endOk and (startDt.result > endDt.result)) ["La fecha inicial no puede ser posterior a la fecha final."] else [])]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <!--
+        Pantalla: valida paginación, lanza APP:BAD_REQUEST si hay errores y llama a SAPI-Oracle.
+        Entrada: vars.reportSapiPath, vars.reportErrors
+    -->
+    <sub-flow name="bapi-call-sapi-report-subflow" doc:id="bapi-report-call-subflow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-report-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | path=" ++ (vars.reportSapiPath default "") ++ " | query=" ++ write(attributes.queryParams default {}, "application/json")]' />
+
+        <ee:transform doc:name="Validate Paging" doc:id="bapi-report-paging-001">
+            <ee:variables>
+                <ee:set-variable variableName="reportErrors"><![CDATA[%dw 2.0
+output application/java
+import try from dw::Runtime
+var q = attributes.queryParams
+var maxLimit = p('reports.maxLimit') as Number
+var limitTry  = try(() -> (q.limit default p('reports.defaultLimit')) as Number)
+var offsetTry = try(() -> (q.offset default "0") as Number)
+var limitOk  = limitTry.success and (limitTry.result >= 1) and (limitTry.result <= maxLimit)
+var offsetOk = offsetTry.success and (offsetTry.result >= 0)
+---
+(vars.reportErrors default [])
+++ (if (!limitOk) ["limit debe estar entre 1 y " ++ (maxLimit as String) ++ "."] else [])
+++ (if (!offsetOk) ["offset debe ser 0 o mayor."] else [])]]></ee:set-variable>
+                <ee:set-variable variableName="reportQueryParams"><![CDATA[%dw 2.0
+output application/java
+var allowed = ["date", "companyId", "directionId", "departmentId", "employeeNumber", "startDate", "endDate", "offset"]
+---
+((attributes.queryParams default {}) filterObject ((value, key) -> (allowed contains (key as String)) and !isEmpty((value default "") as String)))
+++ { limit: (attributes.queryParams.limit default p('reports.defaultLimit')) as String }]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <flow-ref name="bapi-raise-report-errors-subflow" doc:name="Raise Validation Errors" doc:id="bapi-report-raise-ref-001" />
+        <flow-ref name="bapi-request-sapi-report-subflow" doc:name="GET Report SAPI" doc:id="bapi-report-request-ref-001" />
+
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-report-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-report-log-resp-001"
+            message='#[output application/java --- "Report Response -> " ++ (vars.reportSapiPath default "") ++ " | rows=" ++ (sizeOf(payload.rows default []) as String) ++ " | hasMore=" ++ ((payload.hasMore default false) as String)]' />
+    </sub-flow>
+
+    <!--
+        Descarga: valida el formato y devuelve tal cual el archivo binario de SAPI-Oracle
+        (sin DataWeave sobre el contenido), propagando Content-Type y Content-Disposition.
+        Entrada: vars.reportSapiPath, vars.reportErrors
+    -->
+    <sub-flow name="bapi-call-sapi-export-subflow" doc:id="bapi-report-export-subflow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-report-export-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | path=" ++ (vars.reportSapiPath default "") ++ " | query=" ++ write(attributes.queryParams default {}, "application/json")]' />
+
+        <ee:transform doc:name="Validate Format" doc:id="bapi-report-export-format-001">
+            <ee:variables>
+                <ee:set-variable variableName="reportErrors"><![CDATA[%dw 2.0
+output application/java
+var format = lower((attributes.queryParams.format default "csv") as String)
+---
+(vars.reportErrors default [])
+++ (if (!(["csv", "xlsx"] contains format)) ["format debe ser csv o xlsx."] else [])]]></ee:set-variable>
+                <ee:set-variable variableName="reportQueryParams"><![CDATA[%dw 2.0
+output application/java
+var allowed = ["date", "companyId", "directionId", "departmentId", "employeeNumber", "startDate", "endDate"]
+---
+((attributes.queryParams default {}) filterObject ((value, key) -> (allowed contains (key as String)) and !isEmpty((value default "") as String)))
+++ { format: lower((attributes.queryParams.format default "csv") as String) }]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <flow-ref name="bapi-raise-report-errors-subflow" doc:name="Raise Validation Errors" doc:id="bapi-report-export-raise-ref-001" />
+        <flow-ref name="bapi-request-sapi-report-subflow" doc:name="GET Export SAPI" doc:id="bapi-report-export-request-ref-001" />
+
+        <set-variable variableName="outboundHeaders" doc:name="Set File Headers" doc:id="bapi-report-export-headers-001"
+            value="#[output application/java --- { 'Content-Type': attributes.headers['content-type'] default 'application/octet-stream', 'Content-Disposition': attributes.headers['content-disposition'] default 'attachment' }]" />
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-report-export-log-resp-001"
+            message='#[output application/java --- "Export Response -> " ++ (vars.reportSapiPath default "") ++ " | " ++ (vars.outboundHeaders."Content-Disposition" default "")]' />
+    </sub-flow>
+
+    <!-- Lanza APP:BAD_REQUEST (400) con todos los mensajes de vars.reportErrors -->
+    <sub-flow name="bapi-raise-report-errors-subflow" doc:id="bapi-report-raise-subflow-001">
+        <choice doc:name="Has Validation Errors" doc:id="bapi-report-errors-choice-001">
+            <when expression="#[!isEmpty(vars.reportErrors default [])]">
+                <raise-error type="APP:BAD_REQUEST" description="#[(vars.reportErrors default []) joinBy ' ']"
+                    doc:name="Raise Invalid Filters" doc:id="bapi-report-raise-001" />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- GET a SAPI-Oracle. Entrada: vars.reportSapiPath, vars.reportQueryParams -->
+    <sub-flow name="bapi-request-sapi-report-subflow" doc:id="bapi-report-request-subflow-001">
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-report-try-001">
+            <http:request method="GET" doc:name="GET Report SAPI" doc:id="bapi-report-request-001"
+                config-ref="HTTP_Request_SAPI_Oracle"
+                responseTimeout="250000"
+                path="#[vars.reportSapiPath]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+vars.reportQueryParams default {}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <!-- 408/504 no tienen tipo propio en el conector HTTP (llegan como MULE:UNKNOWN → 500): se tratan como timeout (504). -->
+                <on-error-propagate when="#[[408, 504] contains (error.errorMessage.attributes.statusCode default 0)]">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['El reporte tardó demasiado en generarse (HTTP ' ++ (error.errorMessage.attributes.statusCode default 0) as String ++ '). Filtra por dirección o departamento.']"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+</mule>

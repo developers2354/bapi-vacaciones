@@ -1,0 +1,253 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        BAPI - Autorización por relación (plan de seguridad S2/S3).
+
+        La identidad sale SOLO de x-caller-email (xapi lo toma del token). Ningún personId,
+        managerId, role ni autorizo del cliente decide quién es el usuario.
+
+          bapi-caller-context-subflow
+              → vars.callerCtx { personNumber, personId, displayName, email, gerentesSuplidos[] }
+                gerentesSuplidos = gerentes de los que el usuario es suplente VIGENTE hoy.
+                Sin identidad → 401 (bapi-resolve-caller-subflow).
+          bapi-assert-relation-subflow   (vars.targetPersonId | vars.targetDepartmentId,
+                                          vars.relationAllowSelf default true)
+              Permitido si target = el propio usuario (si se permite), un gerente al que suple, o está bajo la
+              jerarquía (allReports) del usuario o de un gerente al que suple.
+              (RF27: el suplente de un reporte directo ya está bajo la jerarquía del N+2.)
+          bapi-assert-approver-subflow   (vars.targetPersonId = dueño de la solicitud)
+              → vars.approverPersonId = jefe de línea del dueño (con cuya identidad firma Oracle).
+              Permitido si el usuario es ese jefe o su suplente vigente. Excepción RF27: si el dueño
+              es suplente vigente de su propio jefe, solo el jefe de ese jefe (N+2) o su suplente.
+              Nadie aprueba lo suyo.
+
+        Lo que no cumple → 403 (bapi-authz-deny-subflow). Errores al consultar jerarquía se propagan (falla cerrado).
+    -->
+
+    <os:object-store name="Caller_Substitutions_Store" doc:name="Caller Substitutions Store" doc:id="bapi-os-caller-subs-001"
+        maxEntries="50000" entryTtl="5" entryTtlUnit="MINUTES" persistent="false" />
+    <os:object-store name="Relation_Store" doc:name="Relation Store" doc:id="bapi-os-relation-001"
+        maxEntries="20000" entryTtl="10" entryTtlUnit="MINUTES" persistent="false" />
+    <os:object-store name="Line_Manager_Store" doc:name="Line Manager Store" doc:id="bapi-os-line-manager-001"
+        maxEntries="20000" entryTtl="10" entryTtlUnit="MINUTES" persistent="false" />
+
+    <!-- ═══ Contexto del usuario ═══ -->
+    <sub-flow name="bapi-caller-context-subflow" doc:id="bapi-caller-ctx-001">
+        <flow-ref name="bapi-resolve-caller-subflow" doc:name="Resolve Caller" doc:id="bapi-caller-ctx-resolve-001" />
+        <set-variable variableName="substitutionsPersonId" value="#[vars.caller.personId]" doc:name="personId" doc:id="bapi-caller-ctx-subs-p-001" />
+        <flow-ref name="bapi-load-substitutions-subflow" doc:name="Suplencias vigentes" doc:id="bapi-caller-ctx-subs-001" />
+        <set-variable variableName="callerCtx" doc:name="Set callerCtx" doc:id="bapi-caller-ctx-set-001"
+            value="#[output application/java --- vars.caller ++ { gerentesSuplidos: vars.substitutionsManagers }]" />
+    </sub-flow>
+
+    <!-- ═══ Solo el propio usuario. Entrada: vars.targetPersonId ═══ -->
+    <sub-flow name="bapi-assert-self-subflow" doc:id="bapi-self-001">
+        <choice doc:name="¿Es el propio usuario?" doc:id="bapi-self-choice-001">
+            <when expression="#[((vars.targetPersonId default '') as String) != vars.callerCtx.personId]">
+                <set-variable variableName="authzDenyReason" value="#['solo el propio colaborador; target=' ++ ((vars.targetPersonId default '') as String)]" doc:name="Motivo" doc:id="bapi-self-reason-001" />
+                <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-self-deny-001" />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- Entrada: vars.substitutionsPersonId → vars.substitutionsManagers [personIdGerente] (caché 5 min) -->
+    <sub-flow name="bapi-load-substitutions-subflow" doc:id="bapi-subs-load-001">
+        <try doc:name="Try Cache" doc:id="bapi-subs-load-try-cache-001">
+            <os:retrieve key="#[vars.substitutionsPersonId]" objectStore="Caller_Substitutions_Store" target="substitutionsManagers" doc:name="Read Cache" doc:id="bapi-subs-load-os-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Cache MISS" doc:id="bapi-subs-load-miss-001">
+                    <http:request method="GET" doc:name="GET security/substitutions" doc:id="bapi-subs-load-request-001"
+                        config-ref="HTTP_Request_SAPI_Vacaciones" path="/security/substitutions" target="substitutionsResponse">
+                        <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java --- { personId: vars.substitutionsPersonId }]]]></http:query-params>
+                    </http:request>
+                    <set-variable variableName="substitutionsManagers" doc:name="Gerentes suplidos" doc:id="bapi-subs-load-set-001"
+                        value="#[output application/java --- (vars.substitutionsResponse default []) map ($.personIdGerente as String)]" />
+                    <os:store key="#[vars.substitutionsPersonId]" objectStore="Caller_Substitutions_Store" failIfPresent="false" doc:name="Cache" doc:id="bapi-subs-load-os-put-001">
+                        <os:value><![CDATA[#[vars.substitutionsManagers]]]></os:value>
+                    </os:store>
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <!-- ═══ ¿El usuario puede ver/actuar sobre vars.targetPersonId? ═══ -->
+    <sub-flow name="bapi-assert-relation-subflow" doc:id="bapi-relation-001">
+        <choice doc:name="¿Relación?" doc:id="bapi-relation-choice-001">
+            <when expression="#[isEmpty(vars.targetPersonId default '') and isEmpty(vars.targetDepartmentId default '')]">
+                <set-variable variableName="authzDenyReason" value="#['petición sin colaborador objetivo']" doc:name="Motivo" doc:id="bapi-relation-empty-001" />
+                <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-relation-empty-deny-001" />
+            </when>
+            <when expression="#[(vars.relationAllowSelf default true) and ((vars.targetPersonId default '') as String) == vars.callerCtx.personId]">
+                <logger level="DEBUG" doc:name="Propio" doc:id="bapi-relation-self-001" message="#['AUTHZ | relación = propio']" />
+            </when>
+            <when expression="#[(vars.callerCtx.gerentesSuplidos default []) contains ((vars.targetPersonId default '') as String)]">
+                <logger level="DEBUG" doc:name="Gerente suplido" doc:id="bapi-relation-suplido-001" message="#['AUTHZ | relación = gerente al que suple']" />
+            </when>
+            <otherwise>
+                <set-variable variableName="relationOk" value="#[false]" doc:name="relationOk = false" doc:id="bapi-relation-init-001" />
+                <foreach collection="#[[vars.callerCtx.personId] ++ (vars.callerCtx.gerentesSuplidos default [])]" doc:name="Usuario y gerentes suplidos" doc:id="bapi-relation-foreach-001">
+                    <choice doc:name="¿Pendiente?" doc:id="bapi-relation-pending-001">
+                        <when expression="#[!vars.relationOk and payload != ((vars.targetPersonId default '') as String)]">
+                            <set-variable variableName="relationManagerId" value="#[payload as String]" doc:name="managerId" doc:id="bapi-relation-m-001" />
+                            <flow-ref name="bapi-is-report-subflow" doc:name="¿Es reporte?" doc:id="bapi-relation-isreport-001" />
+                            <set-variable variableName="relationOk" value="#[vars.isReport]" doc:name="relationOk" doc:id="bapi-relation-set-001" />
+                        </when>
+                    </choice>
+                </foreach>
+                <choice doc:name="¿Relación válida?" doc:id="bapi-relation-ok-001">
+                    <when expression="#[!vars.relationOk]">
+                        <set-variable variableName="authzDenyReason" value="#['sin relación con ' ++ ((vars.targetPersonId default vars.targetDepartmentId default '') as String)]" doc:name="Motivo" doc:id="bapi-relation-reason-001" />
+                        <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-relation-deny-001" />
+                    </when>
+                </choice>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- Entrada: vars.relationManagerId + vars.targetPersonId | targetDepartmentId → vars.isReport (caché 10 min) -->
+    <sub-flow name="bapi-is-report-subflow" doc:id="bapi-isreport-001">
+        <set-variable variableName="relationQuery" doc:name="Query" doc:id="bapi-isreport-query-001"
+            value="#[output application/java --- { managerPersonId: vars.relationManagerId } ++ (
+                if (!isEmpty(vars.targetPersonId default '')) { targetPersonId: vars.targetPersonId as String }
+                else { targetDepartmentId: (vars.targetDepartmentId default '') as String })]" />
+        <set-variable variableName="relationKey" value="#[write(vars.relationQuery, 'application/json')]" doc:name="Key" doc:id="bapi-isreport-key-001" />
+        <try doc:name="Try Cache" doc:id="bapi-isreport-try-001">
+            <os:retrieve key="#[vars.relationKey]" objectStore="Relation_Store" target="isReport" doc:name="Read Cache" doc:id="bapi-isreport-os-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Cache MISS" doc:id="bapi-isreport-miss-001">
+                    <http:request method="GET" doc:name="GET security/reports" doc:id="bapi-isreport-request-001"
+                        config-ref="HTTP_Request_SAPI_Oracle" path="/security/reports" target="isReportResponse">
+                        <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+                        <http:query-params><![CDATA[#[vars.relationQuery]]]></http:query-params>
+                    </http:request>
+                    <set-variable variableName="isReport" value="#[(vars.isReportResponse.isReport default false) as Boolean]" doc:name="isReport" doc:id="bapi-isreport-set-001" />
+                    <os:store key="#[vars.relationKey]" objectStore="Relation_Store" failIfPresent="false" doc:name="Cache" doc:id="bapi-isreport-os-put-001">
+                        <os:value><![CDATA[#[vars.isReport]]]></os:value>
+                    </os:store>
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <!-- ═══ ¿El usuario puede aprobar/rechazar la solicitud de vars.targetPersonId? ═══ -->
+    <sub-flow name="bapi-assert-approver-subflow" doc:id="bapi-approver-001">
+        <set-variable variableName="lineManagerPersonId" value="#[vars.targetPersonId as String]" doc:name="Dueño" doc:id="bapi-approver-owner-001" />
+        <flow-ref name="bapi-line-manager-subflow" doc:name="Jefe del dueño" doc:id="bapi-approver-lm-001" />
+        <set-variable variableName="approverPersonId" value="#[vars.lineManager]" doc:name="approverPersonId" doc:id="bapi-approver-set-001" />
+        <choice doc:name="¿Puede autorizar?" doc:id="bapi-approver-choice-001">
+            <when expression="#[(vars.targetPersonId as String) == vars.callerCtx.personId]">
+                <set-variable variableName="authzDenyReason" value="#['no puede autorizar su propia solicitud']" doc:name="Motivo" doc:id="bapi-approver-self-001" />
+                <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-approver-deny-self-001" />
+            </when>
+            <when expression="#[vars.approverPersonId == null]">
+                <set-variable variableName="authzDenyReason" value="#['el colaborador no tiene jefe de línea en Oracle']" doc:name="Motivo" doc:id="bapi-approver-nolm-001" />
+                <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-approver-deny-nolm-001" />
+            </when>
+            <otherwise>
+                <!-- RF27: si el dueño es suplente vigente de su propio jefe, la solicitud se escala al N+2;
+                     ni el jefe (N+1) ni sus suplentes pueden autorizarla. -->
+                <set-variable variableName="substitutionsPersonId" value="#[vars.targetPersonId as String]" doc:name="Dueño" doc:id="bapi-approver-rf27-p-001" />
+                <flow-ref name="bapi-load-substitutions-subflow" doc:name="Suplencias del dueño" doc:id="bapi-approver-rf27-subs-001" />
+                <choice doc:name="¿Escalamiento RF27?" doc:id="bapi-approver-rf27-choice-001">
+                    <when expression="#[(vars.substitutionsManagers default []) contains vars.approverPersonId]">
+                        <set-variable variableName="lineManagerPersonId" value="#[vars.approverPersonId]" doc:name="Jefe" doc:id="bapi-approver-rf27-lm-p-001" />
+                        <flow-ref name="bapi-line-manager-subflow" doc:name="Jefe del jefe" doc:id="bapi-approver-rf27-lm-001" />
+                        <choice doc:name="¿Es el N+2?" doc:id="bapi-approver-rf27-n2-001">
+                            <when expression="#[vars.lineManager == null or (vars.lineManager != vars.callerCtx.personId and !((vars.callerCtx.gerentesSuplidos default []) contains vars.lineManager))]">
+                                <set-variable variableName="authzDenyReason" value="#['solicitud escalada al N+2 (RF27); colaborador ' ++ (vars.targetPersonId as String)]" doc:name="Motivo" doc:id="bapi-approver-reason-001" />
+                                <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-approver-deny-001" />
+                            </when>
+                        </choice>
+                    </when>
+                    <when expression="#[vars.approverPersonId != vars.callerCtx.personId and !((vars.callerCtx.gerentesSuplidos default []) contains vars.approverPersonId)]">
+                        <set-variable variableName="authzDenyReason" value="#['no es jefe ni suplente del jefe del colaborador ' ++ (vars.targetPersonId as String)]" doc:name="Motivo" doc:id="bapi-approver-reason-002" />
+                        <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-approver-deny-002" />
+                    </when>
+                </choice>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- Entrada: vars.lineManagerPersonId → vars.lineManager (String o null; caché 10 min) -->
+    <sub-flow name="bapi-line-manager-subflow" doc:id="bapi-lm-001">
+        <try doc:name="Try Cache" doc:id="bapi-lm-try-001">
+            <os:retrieve key="#[vars.lineManagerPersonId]" objectStore="Line_Manager_Store" target="lineManagerEntry" doc:name="Read Cache" doc:id="bapi-lm-os-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Cache MISS" doc:id="bapi-lm-miss-001">
+                    <http:request method="GET" doc:name="GET security/line-manager" doc:id="bapi-lm-request-001"
+                        config-ref="HTTP_Request_SAPI_Oracle" path="/security/line-manager" target="lineManagerResponse">
+                        <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java --- { personId: vars.lineManagerPersonId }]]]></http:query-params>
+                    </http:request>
+                    <set-variable variableName="lineManagerEntry" value="#[output application/java --- { id: vars.lineManagerResponse.lineManagerPersonId default null }]" doc:name="Entry" doc:id="bapi-lm-entry-001" />
+                    <os:store key="#[vars.lineManagerPersonId]" objectStore="Line_Manager_Store" failIfPresent="false" doc:name="Cache" doc:id="bapi-lm-os-put-001">
+                        <os:value><![CDATA[#[vars.lineManagerEntry]]]></os:value>
+                    </os:store>
+                </on-error-continue>
+            </error-handler>
+        </try>
+        <set-variable variableName="lineManager" value="#[if (vars.lineManagerEntry.id == null) null else (vars.lineManagerEntry.id as String)]" doc:name="lineManager" doc:id="bapi-lm-set-001" />
+    </sub-flow>
+
+    <!-- Entrada: vars.absenceIdToCheck → vars.absenceInfo { absenceId, personId, dispStatus, approvalStatus, absenceStatus } (Oracle, sin caché) -->
+    <sub-flow name="bapi-load-absence-subflow" doc:id="bapi-abs-load-001">
+        <choice doc:name="¿absenceId válido?" doc:id="bapi-abs-load-val-001">
+            <when expression="#[!(((vars.absenceIdToCheck default '') as String) matches /^[0-9]{1,20}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="absenceId es requerido y numérico." doc:name="Raise Bad Request" doc:id="bapi-abs-load-400-001" />
+            </when>
+        </choice>
+        <try doc:name="Try SAPI Oracle" doc:id="bapi-abs-load-try-001">
+            <http:request method="GET" doc:name="GET security/absence" doc:id="bapi-abs-load-request-001"
+                config-ref="HTTP_Request_SAPI_Oracle" path="/security/absence" target="absenceInfo">
+                <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java --- { absenceId: vars.absenceIdToCheck as String }]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="La solicitud de vacaciones no existe." />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <!-- ═══ Suplencia propia. Entrada: vars.substituteId, vars.substituteAllowSelf (el suplente puede verla) ═══ -->
+    <sub-flow name="bapi-assert-substitute-owner-subflow" doc:id="bapi-sub-owner-001">
+        <try doc:name="Try SAPI Vacaciones" doc:id="bapi-sub-owner-try-001">
+            <http:request method="GET" doc:name="GET suplencia" doc:id="bapi-sub-owner-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="#['/employee/substitutes/' ++ ((vars.substituteId default '') as String)]" target="substituteRecord">
+                <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="La suplencia no existe." />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <set-variable variableName="substituteRow" value="#[vars.substituteRecord.data default vars.substituteRecord]" doc:name="Registro" doc:id="bapi-sub-owner-row-001" />
+        <choice doc:name="¿Es suya?" doc:id="bapi-sub-owner-check-001">
+            <when expression="#[((vars.substituteRow.personIdGerente default '') as String) != vars.callerCtx.personId and not ((vars.substituteAllowSelf default false) and ((vars.substituteRow.personId default '') as String) == vars.callerCtx.personId)]">
+                <set-variable variableName="authzDenyReason" value="#['la suplencia ' ++ ((vars.substituteId default '') as String) ++ ' no es del usuario']" doc:name="Motivo" doc:id="bapi-sub-owner-reason-001" />
+                <flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-sub-owner-deny-001" />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- ═══ Negar → 403 (con motivo en el log). Entrada: vars.authzDenyReason ═══ -->
+    <sub-flow name="bapi-authz-deny-subflow" doc:id="bapi-deny-001">
+        <logger level="WARN" doc:name="Denegado" doc:id="bapi-deny-log-001"
+            message='#[output application/java --- "AUTHZ | DENEGADO | caller=" ++ (vars.callerCtx.personNumber default "") ++ " | " ++ (attributes.method default "") ++ " " ++ (attributes.requestPath default "") ++ " | " ++ (vars.authzDenyReason default "")]' />
+        <raise-error type="APP:FORBIDDEN" description="No tienes permiso para realizar esta acción." doc:name="Raise Forbidden" doc:id="bapi-deny-403-001" />
+    </sub-flow>
+
+</mule>

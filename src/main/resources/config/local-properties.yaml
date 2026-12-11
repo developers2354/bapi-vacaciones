@@ -1,0 +1,4 @@
+# Puerto local único para bapi-vacaciones (evita conflicto con xapi/sapi)
+http:
+  private.port: "8092"
+  downstream.protocol: "HTTP"

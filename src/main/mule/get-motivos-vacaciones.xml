@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/catalog/reasons
+        Proxy hacia sapi-vacaciones /api/v1/catalog/reasons.
+        Retorna el catálogo de motivos de vacaciones activos desde PostgreSQL.
+    -->
+    <flow name="get-motivos-vacaciones-flow" doc:id="bapi-vac-motivos-flow-001">
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-vac-motivos-log-001"
+            message='#["Executing | " ++ flow.name ++ " - Get Motivos Vacaciones"]' />
+
+        <set-variable variableName="startMotivosFlow" value="#[(now() as DateTime)]"
+            doc:name="Set startMotivosFlow" doc:id="bapi-var-motivos-start-001" />
+
+        <try doc:name="Try SAPI Vacaciones" doc:id="bapi-motivos-try-001">
+            <http:request method="GET"
+                doc:name="GET /catalog/reasons"
+                doc:id="bapi-motivos-req-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/catalog/reasons">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Content-Type" : "application/json",
+    "Accept"       : "application/json"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <logger level="ERROR" doc:name="Downstream Error Detail" doc:id="bapi-motivos-err-log-001"
+                        message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN")]' />
+                    <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), 'application/json')]" doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="LOG Timing BAPI Motivos"
+            doc:id="bapi-log-motivos-timing-001"
+            message='#[%dw 2.0
+output application/java
+var totalMs = ((now() as DateTime) - vars.startMotivosFlow) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | total_bapi_motivos=" ++ totalMs as String ++ "ms | records=" ++ (sizeOf(payload default []) as String)]' />
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-motivos-log-resp-001"
+            message="#['Response -> ' ++ (sizeOf(payload default []) as String) ++ ' motivos']" />
+    </flow>
+</mule>

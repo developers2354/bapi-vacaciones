@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/workers/search
+        Proxy hacia SAPI-Oracle /workers/search (búsqueda de reportes del gerente).
+        Alinea la arquitectura xapi → bapi → sapi (antes xapi llamaba directo a sapi-oracle).
+        La validación de params y el armado del q de Oracle viven en sapi-oracle.
+    -->
+    <flow name="bapi-get-search-workers-flow" doc:id="bapi-get-search-workers-001">
+        <!-- Seguridad: búsqueda solo dentro de su jerarquía o la de un gerente al que suple (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-sw-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.queryParams.personId default '']" doc:name="Objetivo" doc:id="bapi-sw-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-sw-relation-001" />
+
+
+        <!-- Sin listener: enrutado por APIKit → get:\workers\search:bapi-vacaciones-config -->
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-log-start-sw-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.queryParams.personId default "") ++ " | personNumber=" ++ (attributes.queryParams.personNumber default "") ++ " | displayName=" ++ (attributes.queryParams.displayName default "")]' />
+
+        <set-variable variableName="searchParams"
+            value="#[attributes.queryParams]"
+            doc:name="Save query params" doc:id="bapi-var-sw-params-001" />
+
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-try-sw-001">
+            <http:request method="GET" doc:name="GET Search Workers SAPI" doc:id="bapi-sapi-sw-001"
+                config-ref="HTTP_Request_SAPI_Oracle"
+                path="/workers/search">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+	"personId"     : vars.searchParams.personId default "",
+	"assignmentId" : vars.searchParams.assignmentId default "",
+	"personNumber" : vars.searchParams.personNumber default "",
+	"displayName"  : vars.searchParams.displayName default "",
+	"departmentId" : vars.searchParams.departmentId default "",
+	// Tope 500 por página
+	"limit"        : do { var n = (vars.searchParams.limit default "25") as Number default 25 --- (if (n > 500) 500 else if (n < 1) 25 else n) as String },
+	"offset"       : vars.searchParams.offset default "0"
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> write(error.errorMessage.payload, &quot;application/json&quot;)).result) default '{}']" doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <logger level="ERROR" doc:name="Downstream Error Detail" message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ ((vars.downstreamErrorBody default "null") as String)]' />
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-transform-sw-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-log-resp-sw-001"
+            message='#[output application/java --- "Search Workers proxied | results=" ++ (sizeOf(payload.data.response.empleados default []) as String)]' />
+    </flow>
+</mule>

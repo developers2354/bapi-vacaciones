@@ -1,0 +1,13 @@
+# Propiedades NO sensibles especificas de este entorno.
+# (Las comunes van en common.yaml; las sensibles en config/secured/.)
+# El api.id de API Manager se inyecta como variable de entrada en el deploy: -Dapi.id=<ID>.
+
+# --- Funcionalidad nueva (portal de administración) ---
+http:
+  # Mule 4.10+ corta en 30s con 408. Escalonado sapi (230) < bapi (260) < xapi (290).
+  listener.readTimeout: "260000"
+
+# Reportes Fase 2: tamaño de página por defecto y máximo de la pantalla
+reports:
+  defaultLimit: "100"
+  maxLimit: "1000"

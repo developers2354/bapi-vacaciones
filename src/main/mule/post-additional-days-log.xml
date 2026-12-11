@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - POST /api/v1/employee/additional-days/log
+        Proxy hacia SAPI-Vacaciones para registrar el log de días adicionales asignados.
+
+        Body esperado (num_gerente lo fija bapi con el usuario del token; el del body se ignora):
+        {
+            "num_empleado"    : "300000000000101",
+            "num_gerente"     : "300000012345678",
+            "num_adicionales" : 10,
+            "idu_motivo"      : 1,
+            "des_otromotivo"  : "",
+            "correlation_id"  : "mule-correlation-uuid"
+        }
+
+        Propagación de errores:
+          - HTTP:CONNECTIVITY → APP:CONNECTIVITY_ERROR (el XAPI lo captura para SAGA + cola)
+          - HTTP:TIMEOUT      → APP:TIMEOUT_ERROR      (el XAPI lo captura para SAGA + cola)
+
+        Usado por:
+          - XAPI post-additional-days.xml (flujo principal, tras éxito en Oracle HCM)
+          - XAPI retry-additional-days-log.xml (VM Queue consumer, reintentos)
+    -->
+    <flow name="bapi-post-additional-days-log-flow" doc:id="bapi-addlog-flow-001">
+
+        <http:listener
+            path="/api/v1/employee/additional-days/log"
+            allowedMethods="POST"
+            config-ref="api-httpListenerConfig"
+            doc:name="POST Additional Days Log Listener"
+            doc:id="bapi-listener-addlog-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <!-- Deserializar el stream JSON ANTES de cualquier acceso a payload -->
+        <ee:transform doc:name="Deserialize and Save Payload" doc:id="bapi-addlog-deserialize-001">
+            <ee:variables>
+                <ee:set-variable variableName="reqPayload"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <!-- Seguridad: quien otorgó los días es el usuario del token (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-addlog-ctx-001" />
+        <set-variable variableName="reqPayload" doc:name="num_gerente = usuario" doc:id="bapi-addlog-gerente-001"
+            value="#[output application/java --- (vars.reqPayload - 'num_gerente') ++ { num_gerente: vars.callerCtx.personNumber }]" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-addlog-log-001"
+            message='#["Executing | " ++ flow.name ++ " | num_empleado=" ++ (vars.reqPayload.num_empleado default "") ++ " | correlation_id=" ++ (vars.reqPayload.correlation_id default "N/A")]' />
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-addlog-try-001">
+            <http:request method="POST"
+                doc:name="POST Additional Days Log SAPI"
+                doc:id="bapi-sapi-addlog-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/additional-days/log">
+                <http:body><![CDATA[#[output application/json
+---
+vars.reqPayload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Content-Type"    : "application/json",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+
+            <error-handler>
+                <!-- Propagar errores para que el XAPI los capture y active el SAGA + VM Queue -->
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['SAPI-Vacaciones unavailable for log: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['SAPI-Vacaciones timed out for log: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Deserializar respuesta del SAPI antes del logger para evitar UnableToInferOutputTypeException -->
+        <ee:transform doc:name="Deserialize SAPI Response" doc:id="bapi-addlog-deserialize-resp-001">
+            <ee:variables>
+                <ee:set-variable variableName="sapiResponse"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="bapi-addlog-log-002"
+            message='#["Completed | " ++ flow.name ++ " | success=" ++ (vars.sapiResponse.success default false) as String]' />
+    </flow>
+</mule>

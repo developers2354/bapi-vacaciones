@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        Caché de saldos por tipo de ausencia (GET /vacations/types), por colaborador (personId).
+
+        El saldo proyectado de Oracle (loadProjectedBalance) tarda ~1.1 s por tipo; la caché evita
+        recalcularlo en cada pantalla. Reglas para no mostrar un saldo equivocado:
+          · Duración corta (3 min). persistent="true" → en CloudHub es el Object Store compartido,
+            así que borrar en un worker aplica a todos.
+          · Toda escritura que mueve el saldo borra la caché del dueño de la ausencia:
+            agendar, reagendar, cancelar, borrar, aprobar/rechazar y días adicionales
+            (bapi-invalidate-balances-subflow).
+          · La validación de saldo al guardar NO usa esta caché (consulta Oracle en vivo).
+          · Lo que cambia fuera del portal (HR en HCM, carga HDL en proceso) se refleja en ≤ 3 min.
+    -->
+    <os:object-store name="Balances_Store" doc:name="Balances Store" doc:id="bapi-os-balances-001"
+        maxEntries="20000" entryTtl="3" entryTtlUnit="MINUTES" persistent="true" />
+
+    <!-- Entrada: vars.balancesPersonId. Borra los saldos en caché de ese colaborador (si no hay, no pasa nada). -->
+    <sub-flow name="bapi-invalidate-balances-subflow" doc:id="bapi-balances-invalidate-001">
+        <try doc:name="Try borrar" doc:id="bapi-balances-invalidate-try-001">
+            <os:remove key="#[(vars.balancesPersonId default '') as String]" objectStore="Balances_Store" doc:name="Borrar saldos" doc:id="bapi-balances-invalidate-rm-001" />
+            <logger level="DEBUG" doc:name="Logger" doc:id="bapi-balances-invalidate-log-001"
+                message="#['BALANCES CACHE | borrado | personId=' ++ ((vars.balancesPersonId default '') as String)]" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="No había caché" doc:id="bapi-balances-invalidate-nf-001">
+                    <logger level="DEBUG" doc:name="Sin caché" doc:id="bapi-balances-invalidate-nf-log-001" message="#['BALANCES CACHE | sin entrada']" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+</mule>

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        BAPI - GET /api/v1/team/kpis?managerId={personId}
+        KPIs de la pantalla "Estructura Organizacional": total del subárbol, activos hoy, en
+        vacaciones y próximas salidas (7 días). Lee la foto horaria de sapi-oracle
+        (scheduler-team-kpis.xml), con caché de 10 min por gerente.
+        Seguridad: el gerente propio o uno al que supla (security/caller-context.xml).
+    -->
+    <os:object-store name="Team_Kpi_Store" doc:name="Team KPI Store" doc:id="bapi-os-team-kpis-001"
+        maxEntries="20000" entryTtl="10" entryTtlUnit="MINUTES" persistent="false" />
+
+    <flow name="bapi-get-team-kpis-flow" doc:id="bapi-team-kpis-001">
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-team-kpis-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[trim((attributes.queryParams.managerId default '') as String)]" doc:name="Gerente" doc:id="bapi-team-kpis-target-001" />
+        <choice doc:name="¿managerId válido?" doc:id="bapi-team-kpis-valid-001">
+            <when expression="#[!(vars.targetPersonId matches /^\d{1,30}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="managerId es obligatorio y numérico." doc:name="Raise Bad Request" doc:id="bapi-team-kpis-400-001" />
+            </when>
+        </choice>
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-team-kpis-relation-001" />
+
+        <try doc:name="Try caché" doc:id="bapi-team-kpis-cache-try-001">
+            <os:retrieve key="#['v1|' ++ vars.targetPersonId]" objectStore="Team_Kpi_Store" target="cachedKpis" doc:name="Leer caché" doc:id="bapi-team-kpis-cache-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Sin caché" doc:id="bapi-team-kpis-cache-miss-001">
+                    <set-variable variableName="cachedKpis" value="#[null]" doc:name="null" doc:id="bapi-team-kpis-cache-null-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <choice doc:name="¿En caché?" doc:id="bapi-team-kpis-cache-choice-001">
+            <when expression="#[vars.cachedKpis != null]">
+                <set-payload value="#[output application/json --- vars.cachedKpis]" doc:name="Desde caché" doc:id="bapi-team-kpis-cache-hit-001" />
+            </when>
+            <otherwise>
+                <try doc:name="Try SAPI" doc:id="bapi-team-kpis-try-001">
+                    <http:request method="GET" doc:name="GET /team/kpis" doc:id="bapi-team-kpis-request-001"
+                        config-ref="HTTP_Request_SAPI_Oracle" path="/team/kpis">
+                        <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId, "Referer": "local" }]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java --- { "managerId": vars.targetPersonId }]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-propagate type="HTTP:CONNECTIVITY">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+                <set-variable variableName="freshKpis" value="#[output application/java --- read(write(payload, 'application/json'), 'application/json')]" doc:name="KPIs leídos" doc:id="bapi-team-kpis-fresh-001" />
+                <!-- Sin foto (null) no se cachea: aparece en cuanto corra el job -->
+                <choice doc:name="¿Hay foto?" doc:id="bapi-team-kpis-has-001">
+                    <when expression="#[vars.freshKpis is Object]">
+                        <os:store key="#['v1|' ++ vars.targetPersonId]" objectStore="Team_Kpi_Store" failIfPresent="false" doc:name="Guardar caché" doc:id="bapi-team-kpis-cache-put-001">
+                            <os:value><![CDATA[#[vars.freshKpis]]]></os:value>
+                        </os:store>
+                    </when>
+                </choice>
+                <set-payload value="#[output application/json --- vars.freshKpis]" doc:name="Respuesta" doc:id="bapi-team-kpis-resp-001" />
+                <remove-variable variableName="freshKpis" doc:name="Limpiar" doc:id="bapi-team-kpis-clean-001" />
+            </otherwise>
+        </choice>
+    </flow>
+
+</mule>

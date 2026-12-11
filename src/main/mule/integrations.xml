@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - Integraciones sistema a sistema
+          GET /api/v1/integrations/liquidaciones/{employeeNumber}/pending-days   (RF26)
+        Lo consume el Sistema de Liquidaciones (no un usuario del portal): la autenticación
+        es la política de API Manager sobre xapi (Client ID Enforcement / JWT de la app).
+    -->
+    <flow name="bapi-get-liquidacion-pending-days-flow" doc:id="bapi-liq-flow-001">
+        <set-variable variableName="liqEmployeeNumber" value="#[trim((attributes.uriParams.employeeNumber default '') as String)]" doc:name="Set employeeNumber" doc:id="bapi-liq-num-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-liq-log-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | employeeNumber=" ++ vars.liqEmployeeNumber]' />
+        <try doc:name="Try SAPI" doc:id="bapi-liq-try-001">
+            <http:request method="GET" doc:name="GET pending-days" doc:id="bapi-liq-request-001"
+                config-ref="HTTP_Request_SAPI_Oracle" path="#['/terminations/' ++ vars.liqEmployeeNumber ++ '/pending-days']">
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId, "Referer": "local" }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="#['El número ' ++ vars.liqEmployeeNumber ++ ' no corresponde a un colaborador con baja activa.']" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:BAD_REQUEST">
+                    <raise-error type="APP:BAD_REQUEST" description="employeeNumber debe ser numérico." />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Pass-through" doc:id="bapi-liq-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+</mule>

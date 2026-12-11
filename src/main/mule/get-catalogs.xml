@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - Catálogos para los combos de Reportes (Fase 2). Orquestan hacia SAPI-Oracle:
+          GET /api/v1/catalog/legal-employers
+          GET /api/v1/catalog/directions?companyId=
+          GET /api/v1/catalog/departments?companyId=&directionId=
+        Respuesta: [{ "id": "...", "name": "..." }] (pass-through de SAPI).
+    -->
+
+    <flow name="bapi-get-catalog-legal-employers-flow" doc:id="bapi-get-catalog-le-001">
+        <set-variable variableName="catalogSapiPath" value="/catalog/legal-employers" doc:name="Set catalogSapiPath" doc:id="bapi-catalog-le-path-001" />
+        <flow-ref name="bapi-call-sapi-catalog-subflow" doc:name="Call SAPI Catalog" doc:id="bapi-catalog-le-call-001" />
+    </flow>
+
+    <flow name="bapi-get-catalog-directions-flow" doc:id="bapi-get-catalog-dir-001">
+        <set-variable variableName="catalogSapiPath" value="/catalog/directions" doc:name="Set catalogSapiPath" doc:id="bapi-catalog-dir-path-001" />
+        <flow-ref name="bapi-call-sapi-catalog-subflow" doc:name="Call SAPI Catalog" doc:id="bapi-catalog-dir-call-001" />
+    </flow>
+
+    <flow name="bapi-get-catalog-departments-flow" doc:id="bapi-get-catalog-dep-001">
+        <set-variable variableName="catalogSapiPath" value="/catalog/departments" doc:name="Set catalogSapiPath" doc:id="bapi-catalog-dep-path-001" />
+        <flow-ref name="bapi-call-sapi-catalog-subflow" doc:name="Call SAPI Catalog" doc:id="bapi-catalog-dep-call-001" />
+    </flow>
+
+    <sub-flow name="bapi-call-sapi-catalog-subflow" doc:id="bapi-catalog-call-subflow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-catalog-log-start-001"
+            message='#["Executing | " ++ flow.name ++ " | path=" ++ (vars.catalogSapiPath default "") ++ " | companyId=" ++ (attributes.queryParams.companyId default "") ++ " | directionId=" ++ (attributes.queryParams.directionId default "")]' />
+
+        <set-variable variableName="catalogQueryParams" doc:name="Set catalogQueryParams" doc:id="bapi-catalog-qp-001"
+            value="#[(attributes.queryParams default {}) filterObject ((value, key) -> ['companyId', 'directionId'] contains (key as String))]" />
+
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-catalog-try-001">
+            <http:request method="GET" doc:name="GET Catalog SAPI" doc:id="bapi-catalog-request-001"
+                config-ref="HTTP_Request_SAPI_Oracle"
+                path="#[vars.catalogSapiPath]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+vars.catalogQueryParams default {}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-catalog-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+if (payload is Array) payload else []]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-catalog-log-resp-001"
+            message='#[output application/java --- "Catalog Response -> " ++ (vars.catalogSapiPath default "") ++ " | items=" ++ (sizeOf(payload default []) as String)]' />
+    </sub-flow>
+</mule>

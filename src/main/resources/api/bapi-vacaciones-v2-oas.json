@@ -1,0 +1,339 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "BAPI Vacaciones v2",
+    "version": "v1",
+    "description": "SPEC COMPANION (documentacion). El runtime de APIKit usa bapi-vacaciones-v2.raml. Este OAS documenta los mismos endpoints y NO se cablea al router."
+  },
+  "servers": [
+    { "url": "http://localhost:8092/api/v1", "description": "Ejecución local" },
+    { "url": "https://{host}/api/v1", "description": "Ambiente desplegado", "variables": { "host": { "default": "bapi-vacaciones.example" } } }
+  ],
+  "tags": [
+    { "name": "Vacations" },
+    { "name": "Employee" },
+    { "name": "Substitutes" },
+    { "name": "Notifications" },
+    { "name": "Team" },
+    { "name": "Catalog" },
+    { "name": "Workers" },
+    { "name": "Jobs" },
+    { "name": "AdditionalDays" }
+  ],
+  "paths": {
+    "/catalog/reasons": {
+      "get": { "operationId": "getCatalogReasons", "tags": ["Catalog"], "summary": "Catalogo de motivos", "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/{workerNumber}": {
+      "get": { "operationId": "getEmployeeInfo", "tags": ["Employee"], "summary": "Info del empleado", "parameters": [ { "name": "workerNumber", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/{personId}/vacations/summary": {
+      "get": { "operationId": "getVacationSummary", "tags": ["Vacations"], "summary": "Resumen de vacaciones", "parameters": [ { "name": "personId", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } }, { "name": "legalEntityId", "in": "query", "schema": { "type": "string" } }, { "name": "role", "in": "query", "description": "EMPLOYEE | MANAGER | SUBSTITUTE (MANAGER/SUBSTITUTE = vista de aprobación con empalmes; requiere managerId)", "schema": { "type": "string", "enum": ["EMPLOYEE", "MANAGER", "SUBSTITUTE"], "default": "EMPLOYEE" } }, { "name": "managerId", "in": "query", "schema": { "type": "string" } }, { "name": "month", "in": "query", "schema": { "type": "string" } }, { "name": "year", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/departments": {
+      "get": { "operationId": "getDepartments", "tags": ["Employee"], "summary": "Departamentos del gerente", "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/direct-reports": {
+      "get": { "operationId": "getDirectReports", "tags": ["Employee"], "summary": "Reportes directos del gerente", "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/workers/search": {
+      "get": {
+        "operationId": "getSearchWorkers",
+        "tags": ["Workers"],
+        "summary": "Buscar trabajadores en Oracle",
+        "parameters": [
+          { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "personNumber", "in": "query", "schema": { "type": "string" } },
+          { "name": "displayName", "in": "query", "schema": { "type": "string" } },
+          { "name": "departmentId", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 25, "minimum": 1 } },
+          { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0, "minimum": 0 } }
+        ],
+        "responses": {
+          "200": { "description": "Resultados paginados", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "502": { "$ref": "#/components/responses/DownstreamError" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "504": { "$ref": "#/components/responses/GatewayTimeout" }
+        }
+      }
+    },
+    "/employee/substitutes": {
+      "get": { "operationId": "getAllSubstitutes", "tags": ["Substitutes"], "summary": "Listar suplentes", "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } },
+      "post": { "operationId": "postSubstitute", "tags": ["Substitutes"], "summary": "Registrar suplente (personId de Oracle OBLIGATORIO)", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/substitutes/{id}": {
+      "get": { "operationId": "getSubstituteById", "tags": ["Substitutes"], "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } },
+      "patch": { "operationId": "patchSubstitute", "tags": ["Substitutes"], "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ], "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } },
+      "delete": { "operationId": "deleteSubstitute", "tags": ["Substitutes"], "parameters": [ { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/substitutes/manager/{personIdGerente}": {
+      "get": { "operationId": "getSubstitutesByManager", "tags": ["Substitutes"], "parameters": [ { "name": "personIdGerente", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/notifications": {
+      "get": { "operationId": "getNotifications", "tags": ["Notifications"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/notifications/read": {
+      "patch": { "operationId": "patchNotificationsRead", "tags": ["Notifications"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/team/data": {
+      "get": { "operationId": "getTeamData", "tags": ["Team"], "parameters": [ { "name": "managerId", "in": "query", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "schema": { "type": "string" } }, { "name": "offset", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/team/employee/photo": {
+      "get": { "operationId": "getTeamEmployeePhoto", "tags": ["Team"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/vacations": {
+      "post": { "operationId": "postVacation", "tags": ["Vacations"], "summary": "Crear ausencia y autoaprobar cuando createdBy=MANAGER", "description": "La creación es síncrona. Para MANAGER inicia APPROVE y devuelve approvalStatus + approvalJobId sin esperar los ocho reintentos.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationRequest" } } } }, "responses": { "200": { "description": "Creación procesada", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } },
+      "patch": { "operationId": "patchVacation", "tags": ["Vacations"], "summary": "Actualizar días y autoaprobar opcionalmente", "description": "EMPLOYEE solo puede modificar una ausencia pendiente. Con createdBy=MANAGER también se permiten ausencias APPROVED/SCHEDULED; exige managerId y managerName, actualiza y después inicia APPROVE en background. Rechazadas, canceladas, completadas o desconocidas permanecen bloqueadas. Conserva la respuesta actual sin approvalStatus ni jobId.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["absenceId", "personId", "comments", "dates"], "properties": { "absenceId": { "type": "string" }, "personId": { "type": "string", "description": "PersonId del empleado dueño de la ausencia." }, "comments": { "type": "string", "description": "Obligatorio. Se persiste en Oracle HCM." }, "createdBy": { "type": "string", "enum": ["EMPLOYEE", "MANAGER"], "default": "EMPLOYEE", "description": "EMPLOYEE solo modifica pendientes; MANAGER también puede modificar APPROVED/SCHEDULED." }, "managerId": { "type": "string", "description": "Obligatorio cuando createdBy=MANAGER." }, "managerName": { "type": "string", "description": "Obligatorio cuando createdBy=MANAGER; se registra como autorizo." }, "dates": { "type": "array", "items": { "type": "object" } } } } } } }, "responses": { "200": { "description": "Actualización ejecutada (SUCCESS o PARTIAL_SUCCESS)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } }, "400": { "description": "Datos de rol inválidos" }, "403": { "description": "La ausencia no pertenece al empleado" }, "409": { "description": "El estado de la ausencia no es editable para el rol recibido" } } }
+    },
+    "/vacations/details": {
+      "get": { "operationId": "getVacationDetails", "tags": ["Vacations"], "description": "Cada detalle incluye days con IDs Oracle, fecha, horarios, duración y tipo Completo/Matutino/Vespertino. Para MANAGER/SUBSTITUTE se incluye dentro de detalle[].", "parameters": [ { "name": "absenceId", "in": "query", "schema": { "type": "string" } }, { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "managerId", "in": "query", "schema": { "type": "string" } }, { "name": "role", "in": "query", "description": "EMPLOYEE | MANAGER | SUBSTITUTE (MANAGER/SUBSTITUTE = vista de aprobación con empalmes; requiere managerId)", "schema": { "type": "string", "enum": ["EMPLOYEE", "MANAGER", "SUBSTITUTE"], "default": "EMPLOYEE" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } }, { "name": "legalEntityId", "in": "query", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "description": "Cantidad máxima de elementos en el arreglo days", "schema": { "type": "integer", "minimum": 1, "default": 60 } }, { "name": "offset", "in": "query", "description": "Desplazamiento dentro del arreglo days ordenado", "schema": { "type": "integer", "minimum": 0, "default": 0 } } ], "responses": { "200": { "description": "Detalle enriquecido con days", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationDetailResponse" } } } } } }
+    },
+    "/vacations/schedule": {
+      "get": { "operationId": "getVacationSchedule", "tags": ["Vacations"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/vacations/types": {
+      "get": { "operationId": "getVacationTypes", "tags": ["Vacations"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } }, { "name": "legalEntityId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/vacations/action": {
+      "patch": { "operationId": "patchVacationAction", "tags": ["Vacations"], "summary": "Aprobar/Rechazar (APPROVE|REJECT)", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/vacations/action/status/{jobId}": {
+      "get": {
+        "operationId": "getVacationActionStatus",
+        "tags": ["Jobs"],
+        "summary": "Consultar el estado del job de APPROVE/REJECT",
+        "parameters": [ { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } } ],
+        "responses": {
+          "200": { "description": "PROCESSING, SUCCESS o FAILED", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationJobEnvelope" } } } },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "504": { "$ref": "#/components/responses/GatewayTimeout" }
+        }
+      }
+    },
+    "/vacations/balance/add": {
+      "post": { "operationId": "postVacationBalanceAdd", "tags": ["Vacations"], "summary": "Agregar dias adicionales", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/vacations/cancel": {
+      "post": { "operationId": "cancelVacation", "tags": ["Vacations"], "summary": "Cancelar vacaciones (síncrono, objeto unico o array batch)", "description": "Síncrono (sin jobs): espera el batch en Oracle y responde el resultado real (SUCCESS + canceladas) o el error real de Oracle. personId OBLIGATORIO.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "description": "Objeto unico { personId, absenceId, des_comentario } o array para batch. personId OBLIGATORIO." }, "example": [ { "personId": "300000000000101", "absenceId": "300004870918664", "des_comentario": "No hay permisos" } ] } } }, "responses": { "200": { "description": "Cancelación ejecutada (SUCCESS + canceladas)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/vacations/{absenceId}": {
+      "delete": { "operationId": "deleteVacation", "tags": ["Vacations"], "parameters": [ { "name": "absenceId", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/WrappedResponse" } } } } } }
+    },
+    "/employee/additional-days/today": {
+      "get": {
+        "operationId": "getEmployeeAdditionalDaysToday",
+        "tags": ["AdditionalDays"],
+        "summary": "Guard de una asignación diaria",
+        "description": "Listener directo. Devuelve si el colaborador puede recibir días adicionales hoy.",
+        "parameters": [ { "name": "numEmpleado", "in": "query", "required": true, "schema": { "type": "string" } } ],
+        "responses": {
+          "200": { "description": "Resultado del guard", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysTodayEnvelope" } } } },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "504": { "$ref": "#/components/responses/GatewayTimeout" }
+        }
+      }
+    },
+    "/employee/{personId}/additional-days/history": {
+      "get": {
+        "operationId": "getEmployeeAdditionalDaysHistory",
+        "tags": ["AdditionalDays"],
+        "summary": "Historial anual de días adicionales",
+        "description": "Listener directo.",
+        "parameters": [
+          { "name": "personId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "year", "in": "query", "schema": { "type": "integer", "minimum": 2000 } }
+        ],
+        "responses": {
+          "200": { "description": "Totales e histórico", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysHistory" } } } },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "504": { "$ref": "#/components/responses/GatewayTimeout" }
+        }
+      }
+    },
+    "/employee/additional-days/log": {
+      "post": {
+        "operationId": "postEmployeeAdditionalDaysLog",
+        "tags": ["AdditionalDays"],
+        "summary": "Registrar log idempotente",
+        "description": "Listener directo. correlation_id evita duplicados.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysLogRequest" } } } },
+        "responses": {
+          "200": { "description": "Registro procesado; affectedRows puede ser 0 en reintentos", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysWriteResult" } } } },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "504": { "$ref": "#/components/responses/GatewayTimeout" }
+        }
+      }
+    },
+    "/employee/additional-days/outbox": {
+      "post": {
+        "operationId": "postEmployeeAdditionalDaysOutbox",
+        "tags": ["AdditionalDays"],
+        "summary": "Guardar log pendiente en outbox",
+        "description": "Listener directo y durable para reintentos.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysLogRequest" } } } },
+        "responses": {
+          "200": { "description": "Evento almacenado o ya existente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AdditionalDaysWriteResult" } } } },
+          "503": { "$ref": "#/components/responses/ServiceUnavailable" },
+          "504": { "$ref": "#/components/responses/GatewayTimeout" }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "BadRequest": { "description": "Solicitud inválida", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "NotFound": { "description": "Recurso no encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "DownstreamError": { "description": "Error propagado desde SAPI/Oracle", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServiceUnavailable": { "description": "Servicio dependiente no disponible", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "GatewayTimeout": { "description": "Timeout del servicio dependiente", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "VacationDay": {
+        "type": "object",
+        "required": ["PersonAbsenceEntryDetailId", "PersonAbsenceEntryId", "AbsenceDate", "AbsenceDatetime", "AbsenceEndDatetime", "Duration", "StartTime", "EndTime", "type"],
+        "properties": {
+          "PersonAbsenceEntryDetailId": { "type": "integer", "format": "int64", "nullable": true },
+          "PersonAbsenceEntryId": { "type": "integer", "format": "int64", "nullable": true },
+          "AbsenceDate": { "type": "string", "format": "date", "nullable": true },
+          "AbsenceDatetime": { "type": "string", "format": "date-time", "nullable": true },
+          "AbsenceEndDatetime": { "type": "string", "format": "date-time", "nullable": true },
+          "Duration": { "type": "number", "nullable": true },
+          "StartTime": { "type": "string", "nullable": true },
+          "EndTime": { "type": "string", "nullable": true },
+          "type": { "type": "string", "enum": ["Completo", "Matutino", "Vespertino"] }
+        }
+      },
+      "VacationDetailItem": {
+        "type": "object",
+        "required": ["days"],
+        "properties": {
+          "des_comentario": { "type": "string" },
+          "fec_fin": { "type": "string" },
+          "fec_ini": { "type": "string" },
+          "num_dias": { "type": "string" },
+          "idu_estatus": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
+          "des_estatus": { "type": "string" },
+          "color": { "type": "string" },
+          "colorletra": { "type": "string" },
+          "color_gerente": { "type": "string" },
+          "idu_folio": { "type": "integer", "format": "int64" },
+          "fec_estatus": { "type": "string" },
+          "num_gerente": { "type": "string" },
+          "idu_autorizo": { "type": "integer" },
+          "nom_gerente": { "type": "string" },
+          "days": { "type": "array", "items": { "$ref": "#/components/schemas/VacationDay" } }
+        }
+      },
+      "ManagerVacationDetailResponse": {
+        "type": "object",
+        "required": ["detalle"],
+        "properties": {
+          "clv_mensaje": { "type": "integer" },
+          "num_diasporautorizar": { "type": "number" },
+          "des_mensaje": { "type": "string" },
+          "num_diasvacaciones": { "type": "number" },
+          "num_adicionales": { "type": "number" },
+          "num_diasautorizados": { "type": "number" },
+          "num_decision": { "type": "number" },
+          "detalle": { "type": "array", "items": { "$ref": "#/components/schemas/VacationDetailItem" } },
+          "empalmes": { "type": "array", "items": { "type": "object" } },
+          "num_adicionalesagregadas": { "type": "number" },
+          "des_nota": { "type": "string" }
+        }
+      },
+      "VacationDetailResponse": {
+        "oneOf": [
+          { "type": "array", "items": { "$ref": "#/components/schemas/VacationDetailItem" } },
+          { "$ref": "#/components/schemas/ManagerVacationDetailResponse" }
+        ]
+      },
+      "VacationRequest": {
+        "type": "object",
+        "required": ["personId", "assignmentId", "legalEntityId", "absenceTypeId", "dates"],
+        "properties": {
+          "personId": { "type": "string" },
+          "assignmentId": { "type": "string" },
+          "legalEntityId": { "type": "string" },
+          "absenceTypeId": { "type": "string" },
+          "comments": { "type": "string" },
+          "managerId": { "type": "string", "description": "Obligatorio cuando createdBy=MANAGER." },
+          "managerName": { "type": "string", "description": "Obligatorio cuando createdBy=MANAGER; se envía como autorizo." },
+          "employeeName": { "type": "string" },
+          "createdBy": { "type": "string", "enum": ["EMPLOYEE", "MANAGER"], "default": "EMPLOYEE" },
+          "dates": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "WrappedResponse": {
+        "type": "object",
+        "properties": {
+          "data": { "type": "object" },
+          "meta": { "type": "object" }
+        }
+      },
+      "AdditionalDaysTodayEnvelope": {
+        "type": "object",
+        "properties": {
+          "data": { "type": "object", "properties": { "response": { "type": "object", "properties": { "allowed": { "type": "boolean" }, "count": { "type": "integer" }, "ultima_asignacion": { "type": "string", "nullable": true } } } } },
+          "meta": { "type": "object" }
+        }
+      },
+      "AdditionalDaysHistory": {
+        "type": "object",
+        "properties": {
+          "num_adicionalesagregadas": { "type": "number" },
+          "anio": { "type": "integer" },
+          "num_asignaciones": { "type": "integer" },
+          "ultima_asignacion": { "type": "string", "nullable": true },
+          "historico": { "type": "array", "items": { "type": "object" } }
+        }
+      },
+      "AdditionalDaysLogRequest": {
+        "type": "object",
+        "required": ["num_empleado", "num_gerente", "num_adicionales", "correlation_id"],
+        "properties": {
+          "num_empleado": { "type": "string" },
+          "num_gerente": { "type": "string" },
+          "num_adicionales": { "type": "number" },
+          "idu_motivo": { "type": "integer", "nullable": true },
+          "des_motivo": { "type": "string" },
+          "des_otromotivo": { "type": "string" },
+          "plan_name": { "type": "string" },
+          "assignment_id": { "type": "string" },
+          "correlation_id": { "type": "string" }
+        }
+      },
+      "AdditionalDaysWriteResult": {
+        "type": "object",
+        "properties": { "success": { "type": "boolean" }, "affectedRows": { "type": "integer" }, "correlation_id": { "type": "string" }, "status": { "type": "string", "nullable": true } }
+      },
+      "VacationJobEnvelope": {
+        "type": "object",
+        "properties": {
+          "data": { "type": "object", "properties": { "jobId": { "type": "string" }, "absenceId": { "type": "string" }, "personId": { "type": "string" }, "action": { "type": "string" }, "status": { "type": "string", "enum": ["PROCESSING", "SUCCESS", "FAILED", "NOT_FOUND"] }, "message": { "type": "string" }, "errorDetail": { "type": "string", "nullable": true }, "createdAt": { "type": "string" }, "updatedAt": { "type": "string" } } },
+          "meta": { "type": "object" }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "traceId": { "type": "string", "nullable": true },
+              "oracleStatus": { "oneOf": [ { "type": "integer" }, { "type": "string" } ], "nullable": true },
+              "oracleResponse": { "nullable": true },
+              "id": { "type": "string", "example": "API-010" },
+              "code": { "type": "integer", "example": 4010 },
+              "title": { "type": "string", "example": "DOWNSTREAM_ERROR" },
+              "message": { "type": "string" },
+              "description": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

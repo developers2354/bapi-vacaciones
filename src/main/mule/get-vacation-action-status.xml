@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/vacations/action/status/{jobId}
+        ====================================================
+        Polling del estado de un job de acción de vacaciones (APPROVE/REJECT).
+        Delega al sapi-vacaciones (PostgreSQL) vía GET /vacation-jobs/{jobId}.
+
+        Flujo: XAPI → BAPI (este flujo) → SAPI-Vacaciones → PostgreSQL
+
+        El jobId es extraído del URI param por el route en bapi-vacaciones.xml
+        y almacenado en vars.jobId antes de invocar este flujo.
+    -->
+    <flow name="bapi-get-vacation-action-status-flow" doc:id="bapi-get-vac-action-status-flow-001">
+
+        <logger level="INFO" doc:name="Log Start"
+            doc:id="bapi-get-vac-action-status-log-start-001"
+            message='#["Executing | " ++ flow.name ++ " | jobId=" ++ (vars.jobId default "?")]'/>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="bapi-get-vac-action-status-start-001"/>
+
+        <!-- ── Consultar estado del job en SAPI-Vacaciones (PostgreSQL) ── -->
+        <try doc:name="Try GET Job Status (SAPI-Vacaciones)" doc:id="bapi-get-vac-action-status-try-001">
+
+            <http:request method="GET"
+                doc:name="GET vacation-jobs (SAPI-Vacaciones)"
+                doc:id="bapi-get-vac-action-status-sapi-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="#['/vacation-jobs/' ++ (vars.jobId as String)]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody"
+                        value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), 'application/json')]"
+                        doc:name="Save Downstream Error" doc:id="bapi-get-vac-action-status-err-body-001"/>
+                    <set-variable variableName="downstreamHttpStatus"
+                        value="#[error.errorType.identifier]"
+                        doc:name="Save Downstream HTTP Status" doc:id="bapi-get-vac-action-status-err-status-001"/>
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Pass-through: SAPI-Vacaciones ya retorna el wrapper {data, meta} correcto -->
+        <ee:transform doc:name="Pass-through Job Status Response" doc:id="bapi-get-vac-action-status-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Log End"
+            doc:id="bapi-get-vac-action-status-log-end-001"
+            message='#[output application/java --- "Completed | " ++ flow.name ++ " | jobId=" ++ (vars.jobId default "?") ++ " | jobStatus=" ++ ((payload.data.status default "?") as String)]'/>
+
+    </flow>
+
+</mule>

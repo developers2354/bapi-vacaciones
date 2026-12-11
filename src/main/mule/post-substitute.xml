@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - POST /api/v1/employee/substitutes
+        Orquesta el guardado del suplente delegando al SAPI-Oracle (que inserta en PostgreSQL).
+        Este flujo tiene listener propio (bypass APIKit) para endpoints nuevos no publicados en Exchange.
+
+        Payload esperado:
+        {
+          "numEmpleado":         "EMP-001234",
+          "nombrePersona":       "Juan Pérez García",
+          "fechaAlta":           "2026-03-19",
+          "fechaFin":            null,
+          "assignmentIdGerente": "300004002547711",
+          "personIdGerente":     "300000000000103"
+        }
+    -->
+    <flow name="post-vacation-substitute-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Save Substitute"]' />
+        <set-variable variableName="substituteRequest" value="#[payload]" doc:name="Save Request" doc:id="bapi-sub-save-req-rf27-001" />
+        <!-- Seguridad: el jefe es el usuario del token y el suplente es de su equipo (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-sub-ctx-001" />
+        <set-variable variableName="substituteRequest" value="#[output application/json --- (vars.substituteRequest - 'personIdGerente') ++ { personIdGerente: vars.callerCtx.personId }]" doc:name="Gerente = usuario" doc:id="bapi-sub-mgr-001" />
+        <set-payload value="#[vars.substituteRequest]" doc:name="Payload" doc:id="bapi-sub-payload-001" />
+        <set-variable variableName="targetPersonId" value="#[vars.substituteRequest.personId]" doc:name="Suplente" doc:id="bapi-sub-target-001" />
+        <set-variable variableName="relationAllowSelf" value="#[false]" doc:name="No a sí mismo" doc:id="bapi-sub-noself-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Es de su equipo?" doc:id="bapi-sub-relation-001" />
+		<try doc:name="Try" doc:id="bapi-try-sub-001">
+			<http:request method="POST" doc:name="Request" doc:id="bapi-sapi-sub-001" config-ref="HTTP_Request_SAPI_Vacaciones" path="/employee/substitutes">
+				<http:body>#[payload]</http:body>
+				<http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer" : "local",
+	"Content-Type" : "application/json",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+			</http:request>
+		    <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> write(error.errorMessage.payload, &quot;application/json&quot;)).result) default '{}']" doc:name="Save Downstream Error"/>
+                <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                <logger level="ERROR" doc:name="Downstream Error Detail" message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+		<ee:transform doc:name="Transform Message" doc:id="bapi-transform-sub-001">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+		<logger level="DEBUG" doc:name="Logger" doc:id="bapi-log-resp-sub-001" message="Response -> #[payload]" />
+
+		<!-- RF27 Criterio 1: avisar al colaborador que fue asignado como suplente.
+		     Se guarda como notificación del portal; el push/correo depende de
+		     notifications.*.enabled en sapi-vacaciones (hoy apagados). No afecta la respuesta. -->
+		<try doc:name="Try Notificar Suplente" doc:id="bapi-sub-notify-rf27-try-001">
+			<http:request method="POST" doc:name="POST Notificación Suplente" doc:id="bapi-sub-notify-rf27-001"
+				config-ref="HTTP_Request_SAPI_Vacaciones" path="/notifications" target="substituteNotification">
+				<http:body><![CDATA[#[%dw 2.0
+output application/json
+var r = vars.substituteRequest default {}
+fun fecha(v) = if (isEmpty((v default "") as String)) null else (((v as String)[0 to 9]) as Date {format: "yyyy-MM-dd"}) as String {format: "dd/MM/yyyy"}
+var desde = fecha(r.fechaAlta)
+var hasta = fecha(r.fechaFin)
+---
+{
+    personId : (r.personId default "") as String,
+    tipo     : "SUPLENCIA_ASIGNADA",
+    titulo   : "Fuiste asignado como suplente",
+    mensaje  : "Tu jefe directo te asignó como suplente" ++ (if (desde != null) " a partir del " ++ desde else "") ++ (if (hasta != null) " y hasta el " ++ hasta else "") ++ ". Durante ese periodo atenderás las solicitudes de vacaciones de su equipo."
+}]]]></http:body>
+				<http:headers><![CDATA[#[output application/java --- { "Content-Type": "application/json" }]]]></http:headers>
+			</http:request>
+			<error-handler>
+				<on-error-continue type="ANY" doc:name="Ignorar" doc:id="bapi-sub-notify-rf27-err-001">
+					<logger level="WARN" doc:id="bapi-sub-notify-rf27-warn-001"
+						message='#[output application/java --- "RF27 WARN | no se pudo notificar al suplente | " ++ (error.description default "")]' />
+				</on-error-continue>
+			</error-handler>
+		</try>
+    </flow>
+</mule>

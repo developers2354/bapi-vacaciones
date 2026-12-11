@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI-VACACIONES - GET /api/v1/employee/substitutes/{id}
+        Obtiene un suplente por ID, delegando a SAPI-Vacaciones.
+    -->
+    <flow name="bapi-get-substitute-by-id-flow" doc:id="bapi-vac-get-id-flow-001">
+        <!-- Sin listener: enrutado por APIKit → get:\employee\substitutes\(id):bapi-vacaciones-config -->
+
+        <set-variable variableName="startDate"    value="#[now()]"
+            doc:name="Set StartDate" doc:id="bapi-vac-get-id-startdate-001" />
+        <set-variable variableName="substituteId" value="#[attributes.uriParams.id]"
+            doc:name="Set id"        doc:id="bapi-vac-get-id-var-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-vac-get-id-log-start-001"
+            message='#["Executing | " ++ flow.name ++ " | id=" ++ (vars.substituteId default "")]' />
+
+        <!-- Seguridad: la ve el jefe dueño o el propio suplente (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-vac-get-id-ctx-001" />
+        <set-variable variableName="substituteAllowSelf" value="#[true]" doc:name="El suplente puede verla" doc:id="bapi-vac-get-id-self-001" />
+        <flow-ref name="bapi-assert-substitute-owner-subflow" doc:name="¿Es su suplencia?" doc:id="bapi-vac-get-id-owner-001" />
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-vac-get-id-try-001">
+            <http:request method="GET" doc:name="GET SAPI Vacaciones by ID"
+                doc:id="bapi-vac-get-id-sapi-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="#['/employee/substitutes/' ++ vars.substituteId]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY" doc:id="bapi-vac-get-id-err-conn-001">
+                    <logger level="ERROR" doc:id="bapi-vac-get-id-log-conn-001"
+                        message="#['Connectivity Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT" doc:id="bapi-vac-get-id-err-tout-001">
+                    <logger level="ERROR" doc:id="bapi-vac-get-id-log-tout-001"
+                        message="#['Timeout Error | ' ++ flow.name ++ ' | ' ++ error.description]" />
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Pass Through" doc:id="bapi-vac-get-id-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-vac-get-id-log-resp-001"
+            message='#[output application/java --- "Response | " ++ flow.name ++ " | id=" ++ (vars.substituteId default "")]' />
+
+        <error-handler>
+            <on-error-propagate type="APP:CONNECTIVITY_ERROR" doc:id="bapi-vac-get-id-eh-conn-001">
+                <ee:transform doc:name="Transform 503" doc:id="bapi-vac-get-id-eh-conn-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "error": { "id": "API-008", "code": 4008, "title": "SERVICE_UNAVAILABLE", "message": "El servicio dependiente no está disponible.", "description": error.description } }]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0 output application/java --- {"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate type="APP:TIMEOUT_ERROR" doc:id="bapi-vac-get-id-eh-tout-001">
+                <ee:transform doc:name="Transform 504" doc:id="bapi-vac-get-id-eh-tout-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "error": { "id": "API-009", "code": 4009, "title": "GATEWAY_TIMEOUT", "message": "El servicio dependiente excedió el tiempo de espera.", "description": error.description } }]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[504]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0 output application/java --- {"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+            <on-error-propagate enableNotifications="true" logException="true" doc:id="bapi-vac-get-id-eh-gen-001">
+                <logger level="ERROR" doc:id="bapi-vac-get-id-eh-gen-log-001"
+                    message="#[%dw 2.0 output application/json --- {'level': 'ERROR', 'status': 'FAILED', 'message': flow.name, 'tracingId': correlationId default '', 'errorType': (error.errorType.namespace default 'UNKNOWN') ++ ':' ++ (error.errorType.identifier default 'ERROR'), 'description': error.description, 'elapsedTime': (now() - vars.startDate) as Number {unit: 'milliseconds'}}]" />
+                <ee:transform doc:name="Transform 500" doc:id="bapi-vac-get-id-eh-gen-t-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "error": { "id": "API-007", "code": 4007, "title": "INTERNAL_ERROR", "message": "Error interno del servidor.", "description": error.errorType.identifier } }]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                        <ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0 output application/java --- {"x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN"}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+
+</mule>

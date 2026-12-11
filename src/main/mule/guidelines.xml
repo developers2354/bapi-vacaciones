@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - Lineamientos (RF12-14)
+          GET /api/v1/guidelines/metadata → cualquier colaborador identificado (x-caller-email)
+          GET /api/v1/guidelines          → PDF; cualquier colaborador identificado
+          PUT /api/v1/guidelines          → GUIDELINES_WRITE; x-actualizado-por = usuario de la sesión
+        Errores de sapi traducidos a mensajes de negocio: 400 (archivo inválido), 404 (sin documento),
+        412 (versión desactualizada).
+    -->
+
+    <flow name="bapi-get-guidelines-metadata-flow" doc:id="bapi-guide-meta-001">
+        <flow-ref name="bapi-resolve-caller-subflow" doc:name="Resolve Caller" doc:id="bapi-guide-meta-resolve-001" />
+        <try doc:name="Try SAPI" doc:id="bapi-guide-meta-try-001">
+            <http:request method="GET" doc:name="GET guidelines/metadata" doc:id="bapi-guide-meta-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="/guidelines/metadata">
+                <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Pass-through" doc:id="bapi-guide-meta-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <flow name="bapi-get-guidelines-file-flow" doc:id="bapi-guide-file-001">
+        <flow-ref name="bapi-resolve-caller-subflow" doc:name="Resolve Caller" doc:id="bapi-guide-file-resolve-001" />
+        <try doc:name="Try SAPI" doc:id="bapi-guide-file-try-001">
+            <http:request method="GET" doc:name="GET guidelines" doc:id="bapi-guide-file-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="/guidelines">
+                <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="Aún no se han publicado los lineamientos." />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <set-variable variableName="outboundHeaders" doc:name="Set File Headers" doc:id="bapi-guide-file-headers-001"
+            value="#[output application/java --- { 'Content-Type': 'application/pdf', 'Content-Disposition': attributes.headers['content-disposition'] default 'inline; filename=&quot;Lineamientos.pdf&quot;', 'ETag': attributes.headers['etag'] default '' }]" />
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Set httpStatus" doc:id="bapi-guide-file-status-001" />
+    </flow>
+
+    <flow name="bapi-put-guidelines-flow" doc:id="bapi-guide-put-001">
+        <set-variable variableName="guideIfMatch" value="#[(attributes.headers['if-match'] default '') as String]" doc:name="Save If-Match" doc:id="bapi-guide-put-ifmatch-001" />
+        <set-variable variableName="guideFileName" value="#[(attributes.headers['x-file-name'] default '') as String]" doc:name="Save File Name" doc:id="bapi-guide-put-name-001" />
+        <set-variable variableName="requiredPermission" value="GUIDELINES_WRITE" doc:name="Set requiredPermission" doc:id="bapi-guide-put-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Permission" doc:id="bapi-guide-put-authz-001" />
+
+        <try doc:name="Try SAPI" doc:id="bapi-guide-put-try-001">
+            <http:request method="PUT" doc:name="PUT guidelines" doc:id="bapi-guide-put-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="/guidelines">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "x-trace-id"        : vars.traceId default correlationId,
+    "Content-Type"      : "application/pdf",
+    "x-actualizado-por" : vars.caller.workerNumber,
+    "x-file-name"       : vars.guideFileName
+} ++ (if (isEmpty(vars.guideIfMatch)) {} else { "If-Match": vars.guideIfMatch })]]]></http:headers>
+                <!-- El conector HTTP no tiene tipo de error para 412: se acepta y se revisa abajo -->
+                <http:response-validator>
+                    <http:success-status-code-validator values="200..299,412" />
+                </http:response-validator>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:BAD_REQUEST">
+                    <!-- sapi responde { error: { description: "<motivo>" } }: se conserva el motivo para el usuario -->
+                    <ee:transform doc:name="Read SAPI Reason" doc:id="bapi-guide-put-400-read-001">
+                        <ee:variables>
+                            <ee:set-variable variableName="guideError"><![CDATA[%dw 2.0
+import try from dw::Runtime
+output application/java
+var p = error.errorMessage.payload
+var r = try(() -> if (p is Object) p else read(p, "application/json"))
+---
+(if (r.success) (r.result.error.description default null) else null) default "El archivo no es válido."]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                    <raise-error type="APP:BAD_REQUEST" description="#[vars.guideError]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Versión desactualizada?" doc:id="bapi-guide-put-412-choice-001">
+            <when expression="#[(attributes.statusCode default 200) == 412]">
+                <raise-error type="APP:PRECONDITION_FAILED" description="El documento fue actualizado por otra persona. Recarga la página e intenta de nuevo." doc:name="Raise 412" doc:id="bapi-guide-put-412-001" />
+            </when>
+        </choice>
+        <logger level="INFO" doc:name="Logger Updated" doc:id="bapi-guide-put-log-001"
+            message='#[output application/java --- "GUIDELINES | ACTUALIZADO | por=" ++ vars.caller.workerNumber]' />
+        <ee:transform doc:name="Pass-through" doc:id="bapi-guide-put-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+</mule>

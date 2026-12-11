@@ -1,0 +1,378 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/employee/{personId}/vacations/summary
+        Orquesta el resumen de vacaciones: schedule + colores de estatus en paralelo.
+
+        OPTIMIZACIÓN v2:
+        - Se eliminó la doble llamada a Oracle HCM /absences.
+          Antes: BAPI llamaba a sapi-oracle/vacations/schedule (que llamaba /absences)
+                 Y sapi-oracle/vacations/summary (que también llamaba /absences).
+          Ahora: BAPI llama UNA SOLA VEZ a sapi-oracle/vacations/schedule y calcula
+                 todos los totales en un único DataWeave transform (single-pass reduce).
+        - DataWeave: reemplazadas 5 pasadas (filter/map/sum) por 1 sola pasada con reduce.
+        - Eliminada llamada redundante a sapi-oracle/vacations/summary.
+    -->
+    <flow name="bapi-get-vacation-summary-flow" doc:id="bapi-get-vacation-summary-001">
+        <!-- Seguridad: resumen propio o de su equipo (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-summary-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.uriParams.personId default '']" doc:name="Objetivo" doc:id="bapi-summary-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-summary-relation-001" />
+        <!-- Seguridad: los empalmes (overlaps) muestran el equipo de managerId; solo el propio o de su jerarquía -->
+        <choice doc:name="¿Vista de gerente?" doc:id="bapi-summary-mgr-choice-001">
+            <when expression="#[(['MANAGER', 'SUBSTITUTE'] contains upper((attributes.queryParams.role default 'EMPLOYEE') as String)) and !isEmpty(attributes.queryParams.managerId default '')]">
+                <set-variable variableName="targetPersonId" value="#[attributes.queryParams.managerId]" doc:name="Gerente" doc:id="bapi-summary-mgr-target-001" />
+                <set-variable variableName="relationAllowSelf" value="#[true]" doc:name="Propio permitido" doc:id="bapi-summary-mgr-self-001" />
+                <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el gerente?" doc:id="bapi-summary-mgr-relation-001" />
+            </when>
+        </choice>
+
+
+        <!-- Sin listener: enrutado por APIKit → get:\employee\(personId)\vacations\summary:bapi-vacaciones-config -->
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="bapi-var-vsum-startdate-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-log-start-vsum-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.uriParams.personId default "")]' />
+
+        <set-variable variableName="personId"
+            value="#[attributes.uriParams.personId]"
+            doc:name="Set personId" doc:id="bapi-var-vsum-personid-001" />
+        <set-variable variableName="assignmentId"
+            value="#[attributes.queryParams.assignmentId default '']"
+            doc:name="Set assignmentId" doc:id="bapi-var-vsum-assignid-001" />
+        <set-variable variableName="role"
+            value="#[attributes.queryParams.role default 'EMPLOYEE']"
+            doc:name="Set role" doc:id="bapi-var-vsum-role-001" />
+        <set-variable variableName="managerId"
+            value="#[attributes.queryParams.managerId default '']"
+            doc:name="Set managerId" doc:id="bapi-var-vsum-managerid-001" />
+        <set-variable variableName="month"
+            value="#[attributes.queryParams.month default '']"
+            doc:name="Set month" doc:id="bapi-var-vsum-month-001" />
+        <set-variable variableName="year"
+            value="#[attributes.queryParams.year default '']"
+            doc:name="Set year" doc:id="bapi-var-vsum-year-001" />
+
+
+        <!-- Validación de formato: los IDs deben ser numéricos (igual que /vacations/details).
+             IDs no numéricos → 400 limpio, sin llamar a Oracle. Para MANAGER/SUBSTITUTE también managerId. -->
+        <choice doc:name="Validar IDs numéricos" doc:id="bapi-vsum-validate-ids-001">
+            <when expression="#[%dw 2.0
+output application/java
+fun esNum(v) = do {
+    var s = (v default '') as String
+    ---
+    !isEmpty(s) and (s matches /^[0-9]+$/)
+}
+var role = vars.role default 'EMPLOYEE'
+---
+not (esNum(vars.personId) and esNum(vars.assignmentId) and (if (role == 'MANAGER' or role == 'SUBSTITUTE') esNum(vars.managerId) else true))]">
+                <set-variable variableName="downstreamHttpStatus" value="BAD_REQUEST" doc:name="Status BAD_REQUEST" doc:id="bapi-vsum-validate-status-001"/>
+                <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+var role = vars.role default 'EMPLOYEE'
+---
+write({ error: { id: 'API-400', code: 4000, title: 'BAD_REQUEST', message: 'Parámetros inválidos.', description: 'Se esperan IDs numéricos: personId, assignmentId' ++ (if (role == 'MANAGER' or role == 'SUBSTITUTE') ', managerId' else '') } }, 'application/json')]" doc:name="Build 400 body" doc:id="bapi-vsum-validate-body-001"/>
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="Parámetros inválidos: se esperan IDs numéricos"/>
+            </when>
+        </choice>
+
+        <!--
+            scatter-gather con 1 ó 2 ramas en paralelo:
+              1. sapi-oracle /vacations/schedule  → UNA SOLA llamada a Oracle /absences
+              2. sapi-oracle /vacations/overlaps   → empalmes (solo si role=MANAGER o SUBSTITUTE)
+            (Los colores de estatus salen de dw/StatusColors.dwl, sin BD.)
+
+            ELIMINADA: la rama a sapi-oracle /vacations/summary que hacía una segunda
+            llamada idéntica a Oracle /absences. Ahora los totales se calculan aquí
+            en el DataWeave "Aggregate Summary" con un single-pass reduce.
+        -->
+        <scatter-gather doc:name="Parallel: Schedule + Overlaps" doc:id="bapi-sg-vsum-001">
+            <route>
+                <!-- Tiempo inicio llamada a SAPI Oracle schedule -->
+                <set-variable variableName="startScheduleCall" value="#[(now() as DateTime)]"
+                    doc:name="Set startScheduleCall" doc:id="bapi-var-vsum-start-sched-001" />
+                <try doc:name="Try SAPI Schedule" doc:id="bapi-try-vsum-schedule-001">
+                    <!-- Llama a /vacations/summary SIEMPRE con role=EMPLOYEE (todas las ausencias),
+                         para que los contadores (agendadas/autorizadas/por autorizar) sean iguales
+                         para colaborador, gerente y suplente, y coincidan con /vacations/details.
+                         El filtro de la lista para MANAGER/SUBSTITUTE (solo AWAITING, SCHEDULED,
+                         INPROGRESS) se aplica abajo en "Aggregate Summary", despues de contar.
+                         Antes se filtraba en Oracle y el gerente no contaba las Completadas. -->
+                    <http:request method="GET" doc:name="GET Vacation Summary" doc:id="bapi-sapi-vsum-schedule-001"
+                        config-ref="HTTP_Request_SAPI_Oracle"
+                        path="/employee/{personId}/vacations/summary">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                        <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId
+}]]]></http:uri-params>
+                        <http:query-params><![CDATA[#[%dw 2.0
+output application/java
+---
+{
+    "role" : "EMPLOYEE"
+}
+++ (if ((vars.month default "") != "") { "month" : vars.month } else {})
+++ (if ((vars.year  default "") != "") { "year"  : vars.year  } else {})]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <!-- Ruta CRÍTICA (schedule/existencia): cualquier error se captura en sentinel
+                             (con status + body real) para propagarlo DESPUÉS del scatter-gather. Cubre
+                             colaborador inexistente (404) y errores reales de Oracle, sin response vacío. -->
+                        <on-error-continue type="ANY" doc:name="Schedule error sentinel" doc:id="bapi-vsum-schedule-notfound-001">
+                            <logger level="WARN" doc:name="Schedule Error"
+                                message='#["WARN | " ++ flow.name ++ " | schedule call failed | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | " ++ (error.description default "")]' />
+                            <set-payload value="#[%dw 2.0
+output application/json
+---
+{ sgError: true, status: (error.errorType.identifier default 'INTERNAL_SERVER_ERROR'), body: write((error.errorMessage.payload default {}), 'application/json') }]"
+                                doc:name="Schedule error sentinel" doc:id="bapi-vsum-schedule-notfound-sentinel-001" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+                <logger level="INFO" doc:name="LOG Tiempo Schedule"
+                    doc:id="bapi-log-vsum-sched-time-001"
+                    message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startScheduleCall) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | sapi-oracle /vacations/schedule (Oracle HCM /absences) | personId=" ++ vars.personId ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+            </route>
+            <!-- Rama 2: Overlaps — solo se ejecuta si role=MANAGER o SUBSTITUTE y managerId está presente -->
+            <route>
+                <choice doc:name="Fetch Overlaps if MANAGER/SUBSTITUTE" doc:id="bapi-choice-vsum-overlaps-001">
+                    <when expression="#[(vars.role == 'MANAGER' or vars.role == 'SUBSTITUTE') and (vars.managerId != '' and vars.managerId != null)]">
+                        <try doc:name="Try SAPI Overlaps" doc:id="bapi-try-vsum-overlaps-001">
+                            <http:request method="GET" doc:name="GET Vacation Overlaps" doc:id="bapi-sapi-vsum-overlaps-001"
+                                config-ref="HTTP_Request_SAPI_Oracle"
+                                path="/vacations/overlaps">
+                                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId"  : vars.personId,
+    "managerId" : vars.managerId
+}]]]></http:query-params>
+                            </http:request>
+                            <error-handler>
+                                <on-error-continue doc:name="Default empty overlaps on error" doc:id="bapi-vsum-overlaps-err-001">
+                                    <logger level="WARN" doc:name="Overlaps Error"
+                                        message='#["WARN | " ++ flow.name ++ " | overlaps call failed | " ++ (error.description default "")]' />
+                                    <set-payload value="#[output application/json --- {data: {response: []}}]"
+                                        doc:name="Default empty overlaps" doc:id="bapi-vsum-overlaps-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </when>
+                    <otherwise>
+                        <!-- No aplica overlaps para rol EMPLOYEE o sin managerId -->
+                        <set-payload value="#[output application/json --- {data: {response: []}}]"
+                            doc:name="Skip Overlaps" doc:id="bapi-vsum-overlaps-skip-001" />
+                    </otherwise>
+                </choice>
+            </route>
+            <!-- Rama 3: Autorizadores (quién autorizó/rechazó cada ausencia) desde PostgreSQL.
+                 Batch por employeePersonId (= personId), no depende de los folios. -->
+            <route>
+                <try doc:name="Try SAPI Authorizers" doc:id="bapi-try-vsum-authorizers-001">
+                    <http:request method="GET" doc:name="GET Vacation Authorizers" doc:id="bapi-sapi-vsum-authorizers-001"
+                        config-ref="HTTP_Request_SAPI_Vacaciones"
+                        path="/vacation-authorizers">
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "employeePersonId" : vars.personId
+}]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-continue doc:name="Default empty authorizers on error" doc:id="bapi-vsum-authorizers-err-001">
+                            <logger level="WARN" doc:name="Authorizers Error"
+                                message='#["WARN | " ++ flow.name ++ " | authorizers call failed | " ++ (error.description default "")]' />
+                            <set-payload value="#[output application/json --- {data: {response: []}}]"
+                                doc:name="Default empty authorizers" doc:id="bapi-vsum-authorizers-default-001" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </route>
+        </scatter-gather>
+
+        <!-- Extraer resultados del scatter-gather a variables -->
+        <set-variable variableName="scheduleResponse" value="#[payload.'0'.payload]"
+            doc:name="Extract scheduleResponse" doc:id="bapi-sg-vsum-extract-sched-001" />
+        <set-variable variableName="overlapsResponse" value="#[payload.'1'.payload.data.response default []]"
+            doc:name="Extract overlapsResponse" doc:id="bapi-sg-vsum-extract-overlaps-001" />
+        <set-variable variableName="authorizersResponse" value="#[payload.'2'.payload.data.response default []]"
+            doc:name="Extract authorizersResponse" doc:id="bapi-sg-vsum-extract-authorizers-001" />
+
+        <!-- Si la ruta crítica (schedule/existencia) falló, propagar el error real con su status + body
+             (colaborador inexistente 404, error de Oracle, etc.). bapi-main reemite body+status. -->
+        <choice doc:name="¿Falló schedule?" doc:id="bapi-vsum-notfound-check-001">
+            <when expression="#[(vars.scheduleResponse.sgError default false)]">
+                <set-variable variableName="downstreamErrorBody" value="#[vars.scheduleResponse.body default '{}']" doc:name="Schedule error body"/>
+                <set-variable variableName="downstreamHttpStatus" value="#[vars.scheduleResponse.status default 'INTERNAL_SERVER_ERROR']" doc:name="Schedule error status"/>
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="Error al obtener el resumen del colaborador."/>
+            </when>
+        </choice>
+
+        <!-- Tiempo inicio procesamiento DataWeave -->
+        <set-variable variableName="startProcessing" value="#[(now() as DateTime)]"
+            doc:name="Set startProcessing" doc:id="bapi-var-vsum-start-proc-001" />
+
+        <!--
+            OPTIMIZACIÓN DataWeave: single-pass reduce
+            Antes: 5 pasadas separadas sobre el array periodos
+              - 1x map para construir periodos
+              - 2x filter + 2x sum para diasAgendados, diasPorAutorizar, diasAutorizados
+            Ahora: 1 sola pasada con reduce que acumula los 3 contadores simultáneamente.
+            Ahorro: O(4n) → O(n) donde n = número de periodos del colaborador.
+        -->
+        <ee:transform doc:name="Aggregate Summary" doc:id="bapi-transform-vsum-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+                    %dw 2.0
+                    import lookupColor, COLOR_MARCA from dw::StatusColors
+                    import configMessages from dw::MessageCatalog
+                    output application/json
+                    
+                    // CORRECCIÓN: Validación segura para extraer el arreglo "absences"
+                    var schedule = if (vars.scheduleResponse.absences != null) 
+                                     vars.scheduleResponse.absences 
+                                   else if (vars.scheduleResponse is Array) 
+                                     vars.scheduleResponse 
+                                   else 
+                                     [vars.scheduleResponse]
+
+                    var overlaps  = if (vars.overlapsResponse is Array) vars.overlapsResponse else []
+                    var overlapMap = overlaps groupBy ($.iduFolio as String default "")
+
+                    var authorizers  = if (vars.authorizersResponse is Array) vars.authorizersResponse else []
+                    var autorizoMap  = authorizers groupBy ($.absenceId as String default "")
+
+                    fun getTipo(dur, st) = if ((dur as Number default 1) < 1) (if (st == "13:00") "v" else "m") else "c"
+                    fun getTurno(dur, st) = if ((dur as Number default 1) < 1) (if (st == "13:00") "Vespertino" else "Matutino") else "Completo"
+
+                    var todosPeriodos = (schedule map ((item) -> do {
+                        var colorInfo   = lookupColor(item.absenceDispStatus default item.status default "")
+                        var dur         = item.duration default 0
+                        var st          = item.startTime default ""
+                        var folioStr    = (item.absenceId default item.PersonAbsenceEntryId default 0) as String
+                        var overlapList = overlapMap[folioStr] default []
+                        var tieneEmpalme = sizeOf(overlapList) > 0
+                        ---
+                        {
+                            "fec_ini":        item.startDate default "",
+                            "fec_fin":        item.endDate default "",
+                            "idu_folio":      item.absenceId default item.PersonAbsenceEntryId default 0,
+                            "num_dias":       dur as String,
+                            "idu_estatus":    colorInfo.idu_estatus,
+                            "nom_estatus":    colorInfo.nom_estatus,
+                            "autorizo":       (autorizoMap[folioStr][0].autorizo) default null,
+                            "des_estatus":    item.absenceDispStatus default item.status default "",
+                            "color":          colorInfo.des_color,
+                            "colorletra":     colorInfo.des_colorletra,
+                            "color_marca":    COLOR_MARCA,
+                            "ver_marca":      overlapList map (o) -> {
+                                "num_empmarca": o.numEmpmarca as Number default 0,
+                                "nom_empmarca": o.nomEmpmarca default "",
+                                "fotoperfil":   ""
+                            },
+                            "idu_marca":      if (tieneEmpalme) 1 else 0,
+                            "tipo":           getTipo(dur, st),
+                            "turno":          getTurno(dur, st),
+                            // Fechas yyyy-MM-dd con medio dia (para pintarlas distinto en los calendarios)
+                            "halfDayDates":   (item.halfDayDates default []) as Array,
+                            // Fechas yyyy-MM-dd reales del periodo (puede tener huecos tras un reagendado)
+                            "absenceDates":   (item.absenceDates default []) as Array,
+                            "absenceType":    item.absenceType default "",
+                            "comments":       item.comments default ""
+                        }
+                    })) filter ($.idu_estatus != 4)
+
+                    // Lista visible: gerente/suplente solo ven las activas (mismo filtro que antes hacia Oracle).
+                    // Los contadores se calculan sobre todosPeriodos, igual para todos los roles.
+                    var esRolGerente = ["MANAGER", "SUBSTITUTE", "SUBTITUTE", "SUPLENTE"] contains upper(vars.role default "EMPLOYEE")
+                    var estatusVisiblesGerente = ["AWAITING", "SCHEDULED", "INPROGRESS"]
+                    var periodos = if (esRolGerente)
+                                       todosPeriodos filter (estatusVisiblesGerente contains upper($.des_estatus default ""))
+                                   else todosPeriodos
+
+                    var estatusQueAgendan = ["Completada", "Pendiente", "Autorizada", "En proceso"]
+                    var totales = if (isEmpty(todosPeriodos)) {diasAgendados: 0.0, diasPorAutorizar: 0.0, diasAutorizados: 0.0}
+                    else todosPeriodos reduce ((item, acc = {diasAgendados: 0.0, diasPorAutorizar: 0.0, diasAutorizados: 0.0}) -> do {
+                        var dias    = (item.num_dias default "0") as Number
+                        var estatus = item.nom_estatus default ""
+                        var esAgendado     = estatusQueAgendan contains estatus
+                        var esPorAutorizar = estatus == "Pendiente"
+                        var esAutorizado   = ["Autorizada", "Completada", "En proceso"] contains estatus
+                        ---
+                        {
+                            diasAgendados:    acc.diasAgendados    + (if (esAgendado)     dias else 0.0),
+                            diasPorAutorizar: acc.diasPorAutorizar + (if (esPorAutorizar) dias else 0.0),
+                            diasAutorizados:  acc.diasAutorizados  + (if (esAutorizado)   dias else 0.0)
+                        }
+                    })
+
+                    var diasAgendados    = totales.diasAgendados
+                    var diasPorAutorizar = totales.diasPorAutorizar
+                    var diasAutorizados  = totales.diasAutorizados
+
+                    var employeeCategoryCode = vars.scheduleResponse.employeeCategoryCode default ""
+                    var employeeCategory     = vars.scheduleResponse.employeeCategory default ""
+                    ---
+                    {
+                        "clv_mensaje":           0,
+                        "num_diasvacaciones":    "0",
+                        "num_adicionales":       "0",
+                        "num_diasautorizados":   diasAutorizados as String,
+                        "des_marca":             configMessages.des_marca,
+                        "num_decision":          "0",
+                        "des_config":            configMessages.des_config,
+                        "num_diasporautorizar":  diasPorAutorizar as String,
+                        "des_mensaje":           "",
+                        "employeeCategoryCode":  employeeCategoryCode,
+                        "employeeCategory":      employeeCategory,
+                        "periodos":              periodos,
+                        "num_totalvacaciones":   "0",
+                        "num_diasagendados":     diasAgendados as String,
+                        "clv_mediodia":          1
+                    }
+                ]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Log tiempo de procesamiento DataWeave y tiempo total BAPI -->
+        <logger level="INFO" doc:name="LOG Timing BAPI Summary"
+            doc:id="bapi-log-vsum-timing-001"
+            message='#[%dw 2.0
+output application/java
+var procMs  = ((now() as DateTime) - vars.startProcessing) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | personId=" ++ vars.personId ++ " | periodos=" ++ (sizeOf(payload.periodos default []) as String) ++ " | procesamiento_dw=" ++ procMs as String ++ "ms | total_bapi=" ++ totalMs as String ++ "ms"]' />
+
+        <logger level="DEBUG" doc:name="Logger Response" doc:id="bapi-log-resp-vsum-001"
+            message='#["Vacation Summary OK | " ++ flow.name ++ " | periodos=" ++ (sizeOf(payload.periodos default []) as String) ++ " | num_diasagendados=" ++ (payload.num_diasagendados default "0") ++ " | num_totalvacaciones=" ++ (payload.num_totalvacaciones default "0")]' />
+    </flow>
+</mule>

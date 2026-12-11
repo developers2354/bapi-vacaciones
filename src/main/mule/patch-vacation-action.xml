@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - PATCH /vacations/action
+        ================================
+        Delega al SAPI Oracle y retorna 200 + jobId para polling.
+        El SAPI Oracle procesa la acción de forma asíncrona.
+
+        El polling del estado del job se realiza en:
+        GET /vacations/action/status/{jobId} → get-vacation-action-status.xml
+    -->
+
+    <!-- ============================================================
+         PATCH /vacations/action
+         Recibe la acción (APPROVE/REJECT) y retorna 202 + jobId
+         ============================================================ -->
+    <flow name="patch-vacation-action-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Approve/Reject Vacation Request (Async)"]' />
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="bapi-pva-start-001" />
+
+        <!-- Seguridad: el dueño sale de Oracle y el aprobador que firma en Oracle es el jefe de
+             línea REAL del dueño (security/caller-context.xml). autorizo = quien decidió. -->
+        <set-variable variableName="actionRequest" value="#[payload]" doc:name="Guardar request" doc:id="bapi-pva-req-001" />
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-pva-ctx-001" />
+        <set-variable variableName="absenceIdToCheck" value="#[vars.actionRequest.absenceId]" doc:name="absenceId" doc:id="bapi-pva-absid-001" />
+        <flow-ref name="bapi-load-absence-subflow" doc:name="Ausencia en Oracle" doc:id="bapi-pva-abs-001" />
+        <set-variable variableName="targetPersonId" value="#[vars.absenceInfo.personId]" doc:name="Dueño" doc:id="bapi-pva-owner-001" />
+        <flow-ref name="bapi-assert-approver-subflow" doc:name="¿Puede autorizar?" doc:id="bapi-pva-approver-001" />
+        <!-- RF5: una solicitud ya Autorizada (o atendida) no se puede rechazar ni volver a aprobar;
+             Oracle sí lo permitiría (SCHEDULED → DENIED), por eso se valida aquí. -->
+        <choice doc:name="¿Está pendiente?" doc:id="bapi-pva-pending-001">
+            <when expression="#[upper((vars.absenceInfo.dispStatus default '') as String) != 'AWAITING']">
+                <logger level="WARN" doc:name="No pendiente" doc:id="bapi-pva-pending-log-001"
+                    message='#[output application/java --- "ACTION | RECHAZADA | absenceId=" ++ (vars.actionRequest.absenceId default "") as String ++ " | estatus=" ++ (vars.absenceInfo.dispStatus default "") as String]' />
+                <raise-error type="APP:BAD_REQUEST" description="Solo se pueden aprobar o rechazar solicitudes pendientes." doc:name="Raise No pendiente" doc:id="bapi-pva-pending-400-001" />
+            </when>
+        </choice>
+        <ee:transform doc:name="Body hacia SAPI" doc:id="bapi-pva-body-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var req = vars.actionRequest
+---
+{
+    absenceId        : req.absenceId as String,
+    action           : req.action,
+    comments         : req.comments,
+    personId         : vars.approverPersonId,
+    employeePersonId : vars.absenceInfo.personId,
+    autorizo         : vars.callerCtx.displayName
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <try doc:name="Try SAPI Oracle Action" doc:id="bapi-pva-try-001">
+            <http:request method="PATCH"
+                doc:name="PATCH Vacation Action (SAPI Oracle)"
+                doc:id="bapi-pva-oracle-001"
+                config-ref="HTTP_Request_SAPI_Oracle"
+                path="/vacations/action">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"          : "local",
+    "Content-Type"     : "application/json",
+    "Accept-Language"  : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody"
+                        value='#[%dw 2.0
+output application/java
+var errBody = error.errorMessage.payload default null
+---
+if (errBody is String) errBody
+else if (errBody is Binary) (errBody as String {encoding: "UTF-8"})
+else if (errBody is Object or errBody is Array) write(errBody, "application/json")
+else if (errBody == null) "null"
+else "unavailable"]'
+                        doc:name="Save Downstream Error" />
+                    <set-variable variableName="downstreamHttpStatus"
+                        value="#[error.errorType.identifier]"
+                        doc:name="Save Downstream HTTP Status" />
+                    <logger level="ERROR" doc:name="Downstream Error Detail"
+                        message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- El saldo del dueño cambió: se borra su caché de saldos (balances-cache.xml) -->
+        <set-variable variableName="balancesPersonId" value="#[vars.absenceInfo.personId]" doc:name="Dueño (caché saldos)" doc:id="bapi-action-bal-owner-001" />
+        <flow-ref name="bapi-invalidate-balances-subflow" doc:name="Borrar caché de saldos" doc:id="bapi-action-bal-inv-001" />
+
+        <!-- Pass-through: el SAPI Oracle retorna 200 con mensaje "Solicitud enviada" -->
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-pva-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <!-- Propagar el 200 del SAPI Oracle -->
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response"
+            doc:id="bapi-pva-log-001"
+            message='#["200 OK | " ++ flow.name ++ " | Fire and Forget | Oracle procesando en background"]' />
+    </flow>
+
+
+</mule>

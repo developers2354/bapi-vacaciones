@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os" xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        BAPI - GET /vacations/types?personId&assignmentId&legalEntityId
+        Tipos de ausencia con su saldo (diasDisponibles) y fecha límite.
+        sapi-oracle arma todo en una llamada (withBalances=true: tipos y planBalances una vez y en paralelo,
+        saldos proyectados en paralelo). El resultado se guarda 3 min por colaborador (balances-cache.xml);
+        cualquier escritura que mueve el saldo borra esa caché.
+    -->
+    <flow name="get-vacation-types-flow">
+        <!-- Seguridad: saldos propios o de su equipo (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-types-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.queryParams.personId default '']" doc:name="Objetivo" doc:id="bapi-types-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-types-relation-001" />
+
+        <set-variable value="#[attributes.queryParams.personId]" doc:name="personId" doc:id="bapi-vt-personid-001" variableName="personId" />
+        <set-variable value="#[attributes.queryParams.assignmentId default '0']" doc:name="assignmentId" doc:id="bapi-vt-assignmentid-001" variableName="assignmentId" />
+        <set-variable value="#[attributes.queryParams.legalEntityId default '0']" doc:name="legalEntityId" doc:id="bapi-vt-legalentityid-001" variableName="legalEntityId" />
+        <set-variable variableName="balancesVariant" value="#[(vars.assignmentId default '0') ++ '|' ++ (vars.legalEntityId default '0')]" doc:name="Variante" doc:id="bapi-types-variant-001" />
+        <set-variable variableName="startTypesFlow" value="#[(now() as DateTime)]" doc:name="Set startTypesFlow" doc:id="bapi-var-types-start-001" />
+
+        <try doc:name="Try caché" doc:id="bapi-types-cache-try-001">
+            <os:retrieve key="#[vars.personId as String]" objectStore="Balances_Store" target="cachedBalances" doc:name="Leer caché" doc:id="bapi-types-cache-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Sin caché" doc:id="bapi-types-cache-miss-001">
+                    <set-variable variableName="cachedBalances" value="#[null]" doc:name="null" doc:id="bapi-types-cache-null-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <choice doc:name="¿En caché?" doc:id="bapi-types-cache-choice-001">
+            <when expression="#[vars.cachedBalances != null and vars.cachedBalances.variant == vars.balancesVariant]">
+                <set-payload value="#[output application/json --- vars.cachedBalances.types]" doc:name="Desde caché" doc:id="bapi-types-cache-hit-001" />
+            </when>
+            <otherwise>
+                <try doc:name="Try Types" doc:id="bapi-types-try-001">
+                    <http:request method="GET" doc:name="GET /vacations/types (con saldos)"
+                        doc:id="bapi-types-req-001"
+                        config-ref="HTTP_Request_SAPI_Oracle"
+                        path="/vacations/types">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"       : "local",
+    "Content-Type"  : "application/json",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId"      : vars.personId,
+    "assignmentId"  : vars.assignmentId,
+    "legalEntityId" : vars.legalEntityId,
+    "withBalances"  : "true"
+}]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-propagate type="HTTP:CONNECTIVITY">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                            <logger level="ERROR" doc:name="Downstream Error Detail"
+                                doc:id="bapi-types-err-log-001"
+                                message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN")]' />
+                            <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), 'application/json')]" doc:name="Save Downstream Error"/>
+                            <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                            <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+                <ee:transform doc:name="Tipos con saldo" doc:id="bapi-types-transform-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+(payload default []) map (tipo) -> {
+    "id"              : (tipo.id default "") as String,
+    "name"            : (tipo.name default "") as String,
+    "diasDisponibles" : ((tipo.diasDisponibles default 0) as Number),
+    // Último día (yyyy-MM-dd) en que se pueden agendar días de este tipo; la app limita el calendario con él
+    "fechaLimite"     : tipo.fechaLimite default null
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <os:store key="#[vars.personId as String]" objectStore="Balances_Store" failIfPresent="false" doc:name="Guardar caché" doc:id="bapi-types-cache-put-001">
+                    <os:value><![CDATA[#[output application/java --- { variant: vars.balancesVariant, types: read(write(payload, 'application/json'), 'application/json') }]]]></os:value>
+                </os:store>
+            </otherwise>
+        </choice>
+
+        <logger level="INFO" doc:name="LOG Timing BAPI Types" doc:id="bapi-log-types-timing-001"
+            message='#[%dw 2.0
+output application/java
+---
+"[TIMING] " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | cache=" ++ (if (vars.cachedBalances != null and vars.cachedBalances.variant == vars.balancesVariant) "HIT" else "MISS") ++ " | total=" ++ ((((now() as DateTime) - vars.startTypesFlow) as Number {unit: "milliseconds"}) as String) ++ "ms"]' />
+    </flow>
+</mule>

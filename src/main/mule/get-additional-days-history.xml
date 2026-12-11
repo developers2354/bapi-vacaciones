@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/employee/{personId}/additional-days/history?year=YYYY
+        Proxy hacia SAPI-Vacaciones para obtener el histórico anual de días adicionales.
+
+        Retorna:
+        {
+            "num_adicionalesagregadas": 10,
+            "anio": 2026,
+            "num_asignaciones": 1,
+            "ultima_asignacion": "2026-05-21T11:00:00",
+            "historico": [...]
+        }
+
+        Usado por:
+          - XAPI get-vacation-summary.xml (scatter-gather ruta 3)
+          - XAPI get-vacation-details.xml (scatter-gather ruta 4, rol MANAGER)
+          - Consumo directo desde apps móviles/web para vista de historial
+    -->
+    <flow name="bapi-get-additional-days-history-flow" doc:id="bapi-addhist-flow-001">
+
+        <http:listener
+            path="/api/v1/employee/{personId}/additional-days/history"
+            allowedMethods="GET"
+            config-ref="api-httpListenerConfig"
+            doc:name="GET Additional Days History Listener"
+            doc:id="bapi-listener-addhist-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+        <!-- Seguridad: historial propio o de su equipo (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-addhist-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.uriParams.personId default '']" doc:name="Objetivo" doc:id="bapi-addhist-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-addhist-relation-001" />
+
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-addhist-log-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.uriParams.personId default "") ++ " | year=" ++ (attributes.queryParams.year default "current")]' />
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-addhist-try-001">
+            <http:request method="GET"
+                doc:name="GET Additional Days History SAPI"
+                doc:id="bapi-sapi-addhist-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/additional-days/history/{personId}">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId" : attributes.uriParams.personId
+}]]]></http:uri-params>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "year" : attributes.queryParams.year default null
+}]]]></http:query-params>
+            </http:request>
+
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['SAPI-Vacaciones unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['SAPI-Vacaciones timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Deserializar payload antes del logger para evitar UnableToInferOutputTypeException -->
+        <ee:transform doc:name="Save Response to Var" doc:id="bapi-addhist-save-resp-001">
+            <ee:variables>
+                <ee:set-variable variableName="addhistResponse"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="bapi-addhist-log-002"
+            message='#["Completed | " ++ flow.name ++ " | num_adicionalesagregadas=" ++ (vars.addhistResponse.num_adicionalesagregadas default 0) as String]' />
+    </flow>
+</mule>

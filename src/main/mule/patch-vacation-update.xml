@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="patch-vacation-update-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Update Vacation Request"]' />
+        <!-- Seguridad (RF3/RF4): solo el dueño de la ausencia (según Oracle) la modifica (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-update-ctx-001" />
+        <set-variable variableName="originalPayload" value="#[output application/json --- (payload - 'personId') ++ { personId: vars.callerCtx.personId }]"
+            doc:name="Save Original Payload" doc:id="bapi-update-save-original-001" />
+        <set-variable variableName="absenceIdToCheck" value="#[vars.originalPayload.absenceId]" doc:name="absenceId" doc:id="bapi-update-absid-001" />
+        <flow-ref name="bapi-load-absence-subflow" doc:name="Ausencia en Oracle" doc:id="bapi-update-abs-001" />
+        <set-variable variableName="targetPersonId" value="#[vars.absenceInfo.personId]" doc:name="Dueño" doc:id="bapi-update-owner-001" />
+        <flow-ref name="bapi-assert-self-subflow" doc:name="¿Es el dueño?" doc:id="bapi-update-self-001" />
+        <set-payload value="#[vars.originalPayload]" doc:name="Restore Payload" doc:id="bapi-update-restore-001" />
+        <try doc:name="Try" doc:id="d54764b4-779e-4058-939b-2c91ab598717">
+            <http:request method="PATCH" doc:name="Request" doc:id="f8f7464b-0811-4b6b-beb8-7b4d386f55cb" config-ref="HTTP_Request_SAPI_Oracle" path="/vacations">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer" : "local",
+	"Content-Type" : "application/json",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <!-- Mule HTTP puede reportar respuestas válidas 4xx sin error type
+                     específico como MULE:UNKNOWN (por ejemplo 409). El status HTTP
+                     real sigue disponible en error.errorMessage.attributes.statusCode. -->
+                <on-error-propagate when="#[
+                    (error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT')
+                    or (((error.errorMessage.attributes.statusCode default 0) as Number) &gt;= 400)
+                    or (error.errorType.identifier == 'UNKNOWN')
+                ]">
+                    <set-variable variableName="downstreamErrorBody"
+                        value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> write(error.errorMessage.payload, &quot;application/json&quot;)).result) default '{}']"
+                        doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus"
+                        value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+var statusCode = (error.errorMessage.attributes.statusCode default null)
+var errorDescription = (error.description default '') as String
+var knownStatusCodes = ['400', '401', '403', '404', '405', '409', '500']
+var statusFromDescription = (knownStatusCodes filter ((code) -&gt; errorDescription contains code))[0] default null
+var resolvedStatusCode = if (statusCode != null) (statusCode as String) else statusFromDescription
+var rawBody = (vars.downstreamErrorBody default '') as String
+var parsedBody = (try(() -&gt; read(rawBody, 'application/json')).result) default {}
+var bodyStatus = upper((parsedBody.error.title default '') as String)
+var statusMap = {
+    '400': 'BAD_REQUEST',
+    '401': 'UNAUTHORIZED',
+    '403': 'FORBIDDEN',
+    '404': 'NOT_FOUND',
+    '405': 'METHOD_NOT_ALLOWED',
+    '409': 'CONFLICT',
+    '500': 'INTERNAL_SERVER_ERROR'
+}
+var canonicalStatuses = ['BAD_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'METHOD_NOT_ALLOWED', 'CONFLICT', 'INTERNAL_SERVER_ERROR']
+---
+if (resolvedStatusCode != null)
+    statusMap[resolvedStatusCode] default (error.errorType.identifier default 'INTERNAL_SERVER_ERROR')
+else if (canonicalStatuses contains bodyStatus)
+    bodyStatus
+else
+    error.errorType.identifier default 'INTERNAL_SERVER_ERROR']"
+                        doc:name="Save Downstream HTTP Status"/>
+                    <logger level="ERROR" doc:name="Downstream Error Detail"
+                        message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | errorType=" ++ ((error.errorType.namespace default "MULE") as String) ++ ":" ++ ((error.errorType.identifier default "UNKNOWN") as String) ++ " | httpStatus=" ++ ((error.errorMessage.attributes.statusCode default "UNKNOWN") as String) ++ " | propagatedStatus=" ++ (vars.downstreamHttpStatus default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- El saldo del dueño cambió: se borra su caché de saldos (balances-cache.xml) -->
+        <set-variable variableName="balancesPersonId" value="#[vars.callerCtx.personId]" doc:name="Dueño (caché saldos)" doc:id="bapi-update-bal-owner-001" />
+        <flow-ref name="bapi-invalidate-balances-subflow" doc:name="Borrar caché de saldos" doc:id="bapi-update-bal-inv-001" />
+
+        <ee:transform doc:name="Transform Message" doc:id="da45253f-0b5b-4e6f-8255-b1f54e0676e7">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="DEBUG" doc:name="Logger" doc:id="16a8fe39-547c-47d3-bb47-25ce01a44faf" message="Response -> #[payload]" />
+    </flow>
+</mule>

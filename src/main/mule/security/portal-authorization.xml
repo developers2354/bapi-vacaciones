@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        BAPI - Autorización del portal de administración (Fase 2).
+
+        Identidad: xapi decodifica el token de Entra ID (validado por la política JWT de
+        API Manager) y manda SOLO el header x-caller-email (= upn). Nada que mande el
+        navegador decide quién es el usuario.
+
+          bapi-resolve-caller-subflow           x-caller-email → vars.caller { personNumber, workerNumber, personId, displayName, email }
+                                                workerNumber = número de empleado del token/Graph; en altas HCM
+                                                es distinto del personNumber (100…). Permisos del portal y
+                                                comparaciones con el número del usuario usan workerNumber.
+                                                (sapi-oracle /workers/by-email, caché 30 min)
+          bapi-load-portal-access-subflow       vars.caller → vars.portalAccess { numEmpleado, rol, permisos[] }
+                                                (sapi-vacaciones /portal/permissions/{n}, caché 2 min)
+          bapi-require-portal-permission-subflow  vars.requiredPermission → 403 si no lo tiene
+
+        Falla cerrado: cualquier error al resolver identidad o permisos se propaga
+        (401 / 403 / error del servicio); nunca se continúa sin verificar.
+    -->
+
+    <os:object-store name="Portal_Caller_Store" doc:name="Portal Caller Store" doc:id="bapi-os-portal-caller-001"
+        maxEntries="50000" entryTtl="30" entryTtlUnit="MINUTES" persistent="false" />
+    <os:object-store name="Portal_Access_Store" doc:name="Portal Access Store" doc:id="bapi-os-portal-access-001"
+        maxEntries="50000" entryTtl="2" entryTtlUnit="MINUTES" persistent="false" />
+
+    <!-- ═══ Identidad: correo del token → empleado ═══ -->
+    <sub-flow name="bapi-resolve-caller-subflow" doc:id="bapi-resolve-caller-001">
+        <set-variable variableName="callerEmail" doc:name="Set callerEmail" doc:id="bapi-resolve-caller-email-001"
+            value="#[vars.callerEmail default lower(trim((attributes.headers['x-caller-email'] default '') as String))]" />
+
+        <choice doc:name="¿Viene identidad?" doc:id="bapi-resolve-caller-choice-001">
+            <when expression="#[!(vars.callerEmail matches /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/)]">
+                <raise-error type="APP:UNAUTHORIZED" description="No se pudo identificar al usuario de la sesión." doc:name="Raise Unauthorized" doc:id="bapi-resolve-caller-401-001" />
+            </when>
+        </choice>
+
+        <try doc:name="Try Caller Cache" doc:id="bapi-resolve-caller-try-cache-001">
+            <os:retrieve key="#['v2|' ++ vars.callerEmail]" objectStore="Portal_Caller_Store" target="caller" doc:name="Read Caller Cache" doc:id="bapi-resolve-caller-os-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Cache MISS" doc:id="bapi-resolve-caller-miss-001">
+                    <set-variable variableName="caller" value="#[null]" doc:name="Caller null" doc:id="bapi-resolve-caller-null-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <choice doc:name="¿En caché?" doc:id="bapi-resolve-caller-cached-001">
+            <when expression="#[vars.caller == null]">
+                <try doc:name="Try SAPI Worker by Email" doc:id="bapi-resolve-caller-try-001">
+                    <http:request method="GET" doc:name="GET workers/by-email" doc:id="bapi-resolve-caller-request-001"
+                        config-ref="HTTP_Request_SAPI_Oracle" path="/workers/by-email" target="callerLookup">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9",
+	"x-trace-id"      : vars.traceId default correlationId
+}]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{ "email": vars.callerEmail }]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-propagate type="HTTP:CONNECTIVITY">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+
+                <choice doc:name="¿Encontrado?" doc:id="bapi-resolve-caller-found-001">
+                    <when expression="#[!((vars.callerLookup.found default false) as Boolean) or isEmpty(vars.callerLookup.personNumber default '')]">
+                        <logger level="WARN" doc:id="bapi-resolve-caller-log-nf-001"
+                            message='#[output application/java --- "PORTAL AUTH | correo sin colaborador en Oracle | email=" ++ vars.callerEmail]' />
+                        <raise-error type="APP:FORBIDDEN" description="Tu usuario no está registrado como colaborador." doc:name="Raise Not Found" doc:id="bapi-resolve-caller-403-001" />
+                    </when>
+                </choice>
+
+                <set-variable variableName="caller" doc:name="Set caller" doc:id="bapi-resolve-caller-set-001"
+                    value="#[output application/java --- {
+    personNumber : vars.callerLookup.personNumber as String,
+    workerNumber : (vars.callerLookup.workerNumber default vars.callerLookup.personNumber) as String,
+    personId     : (vars.callerLookup.personId default '') as String,
+    displayName  : (vars.callerLookup.displayName default '') as String,
+    email        : vars.callerEmail
+}]" />
+                <os:store key="#['v2|' ++ vars.callerEmail]" objectStore="Portal_Caller_Store" failIfPresent="false" doc:name="Cache Caller" doc:id="bapi-resolve-caller-os-put-001">
+                    <os:value><![CDATA[#[vars.caller]]]></os:value>
+                </os:store>
+            </when>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Caller" doc:id="bapi-resolve-caller-log-001"
+            message='#[output application/java --- "PORTAL AUTH | caller=" ++ vars.caller.workerNumber ++ " | email=" ++ vars.callerEmail]' />
+    </sub-flow>
+
+    <!-- ═══ Permisos efectivos del caller ═══ -->
+    <sub-flow name="bapi-load-portal-access-subflow" doc:id="bapi-load-access-001">
+        <try doc:name="Try Access Cache" doc:id="bapi-load-access-try-cache-001">
+            <os:retrieve key="#[vars.caller.workerNumber]" objectStore="Portal_Access_Store" target="portalAccess" doc:name="Read Access Cache" doc:id="bapi-load-access-os-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Cache MISS" doc:id="bapi-load-access-miss-001">
+                    <set-variable variableName="portalAccess" value="#[null]" doc:name="Access null" doc:id="bapi-load-access-null-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <choice doc:name="¿En caché?" doc:id="bapi-load-access-cached-001">
+            <when expression="#[vars.portalAccess == null]">
+                <set-variable variableName="portalLookupNum" value="#[vars.caller.workerNumber]" doc:name="Set portalLookupNum" doc:id="bapi-load-access-num-001" />
+                <flow-ref name="bapi-portal-sapi-get-access-subflow" doc:name="GET permisos" doc:id="bapi-load-access-get-001" />
+                <set-variable variableName="portalAccess" doc:name="Set portalAccess" doc:id="bapi-load-access-set-001"
+                    value="#[output application/java --- {
+    numEmpleado : vars.caller.workerNumber,
+    rol         : vars.portalLookup.rol default null,
+    permisos    : (vars.portalLookup.permisos default []) map ($ as String)
+}]" />
+                <os:store key="#[vars.caller.workerNumber]" objectStore="Portal_Access_Store" failIfPresent="false" doc:name="Cache Access" doc:id="bapi-load-access-os-put-001">
+                    <os:value><![CDATA[#[vars.portalAccess]]]></os:value>
+                </os:store>
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- ═══ Exigir un permiso. Entrada: vars.requiredPermission ═══ -->
+    <sub-flow name="bapi-require-portal-permission-subflow" doc:id="bapi-require-perm-001">
+        <flow-ref name="bapi-resolve-caller-subflow" doc:name="Resolve Caller" doc:id="bapi-require-perm-resolve-001" />
+        <flow-ref name="bapi-load-portal-access-subflow" doc:name="Load Access" doc:id="bapi-require-perm-load-001" />
+        <choice doc:name="¿Tiene el permiso?" doc:id="bapi-require-perm-choice-001">
+            <when expression="#[!((vars.portalAccess.permisos default []) contains (vars.requiredPermission default '#none#'))]">
+                <logger level="WARN" doc:id="bapi-require-perm-log-deny-001"
+                    message='#[output application/java --- "PORTAL AUTH | DENEGADO | caller=" ++ vars.caller.workerNumber ++ " | requiere=" ++ (vars.requiredPermission default "") ++ " | tiene=" ++ write(vars.portalAccess.permisos default [], "application/json")]' />
+                <raise-error type="APP:FORBIDDEN" description="No tienes permiso para esta opción." doc:name="Raise Forbidden" doc:id="bapi-require-perm-403-001" />
+            </when>
+        </choice>
+        <logger level="INFO" doc:name="Logger Granted" doc:id="bapi-require-perm-log-ok-001"
+            message='#[output application/java --- "PORTAL AUTH | PERMITIDO | caller=" ++ vars.caller.workerNumber ++ " | permiso=" ++ vars.requiredPermission]' />
+    </sub-flow>
+
+    <!-- GET sapi-vacaciones /portal/permissions/{n}. Entrada: vars.portalLookupNum → vars.portalLookup -->
+    <sub-flow name="bapi-portal-sapi-get-access-subflow" doc:id="bapi-portal-sapi-get-001">
+        <try doc:name="Try SAPI Vacaciones" doc:id="bapi-portal-sapi-get-try-001">
+            <http:request method="GET" doc:name="GET portal/permissions/{n}" doc:id="bapi-portal-sapi-get-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="#['/portal/permissions/' ++ vars.portalLookupNum]" target="portalLookup">
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+</mule>

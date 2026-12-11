@@ -1,0 +1,21 @@
+http:
+  port: "8082"
+  private.port: "8091"
+  # Tiempo máximo que el listener espera la respuesta del flujo (Mule 4.10+ corta en 30s con 408).
+  # Escalonado sapi < bapi < xapi para que cada capa espere a la de abajo (reportes BIP).
+  listener.readTimeout: "260000"
+  # Protocolo para llamadas entre servicios. Local usa HTTP, otros envs HTTPS
+  downstream.protocol: "HTTPS"
+
+tls:
+  keystorePath: "keystore.jks"
+  type: "JKS"
+  alias: ""
+'secure::tls':
+  password: "QM83G3QYEK3Y"
+  keyPassword: "QM83G3QYEK3Y"
+
+# Reportes Fase 2: tamaño de página por defecto y máximo de la pantalla (la descarga usa /reports/*/export)
+reports:
+  defaultLimit: "100"
+  maxLimit: "1000"

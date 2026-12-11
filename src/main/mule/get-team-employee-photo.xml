@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/team/employee/photo?personId=X
+        Proxy hacia SAPI Oracle para obtener la foto del colaborador.
+    -->
+    <flow name="get-team-employee-photo-flow" doc:id="bapi-get-team-emp-photo-001">
+        <!-- Seguridad: foto propia o de su equipo (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-photo-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.queryParams.personId default '']" doc:name="Objetivo" doc:id="bapi-photo-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-photo-relation-001" />
+
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.queryParams.personId default "")]' />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId"
+            doc:id="bapi-var-team-photo-pid-001" />
+
+
+        <http:request method="GET" sendBodyMode="NEVER" doc:name="GET Team Employee Photo" doc:id="bapi-sapi-team-photo-001"
+            config-ref="HTTP_Request_SAPI_Oracle"
+            path="/team/employee/photo"
+            responseTimeout="120000">
+            <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId
+}]]]></http:query-params>
+        </http:request>
+
+        <logger level="INFO" doc:name="Logger Response"
+            message='#["Photo Response | personId=" ++ (payload.personId default "")]' />
+
+    </flow>
+</mule>

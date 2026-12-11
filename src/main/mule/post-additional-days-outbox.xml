@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - POST /api/v1/employee/additional-days/outbox
+        Dead Letter Safety Net: proxy hacia SAPI para guardar en la tabla outbox
+        cuando la VM Queue agotó todos sus reintentos.
+
+        Body esperado (mismo que /additional-days/log; num_gerente lo fija bapi con el usuario del token):
+        {
+            "num_empleado"    : "300000000000101",
+            "num_gerente"     : "300000012345678",
+            "num_adicionales" : 10,
+            "idu_motivo"      : 4,
+            "des_motivo"      : "Otro",
+            "des_otromotivo"  : "se autoriza por el jefe directo",
+            "plan_name"       : "Plan Vacaciones Dias Adicionales",
+            "assignment_id"   : "E90000001",
+            "correlation_id"  : "mule-correlation-uuid"
+        }
+
+        Propagación de errores:
+          - HTTP:CONNECTIVITY → APP:CONNECTIVITY_ERROR
+          - HTTP:TIMEOUT      → APP:TIMEOUT_ERROR
+
+        Usado por:
+          - XAPI retry-additional-days-log.xml (Dead Letter handler, intentos >= 5)
+    -->
+    <flow name="bapi-post-additional-days-outbox-flow" doc:id="bapi-outbox-flow-001">
+
+        <http:listener
+            path="/api/v1/employee/additional-days/outbox"
+            allowedMethods="POST"
+            config-ref="api-httpListenerConfig"
+            doc:name="POST Additional Days Outbox Listener"
+            doc:id="bapi-listener-outbox-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <!-- Deserializar el stream JSON ANTES de cualquier acceso a payload -->
+        <ee:transform doc:name="Deserialize and Save Payload" doc:id="bapi-outbox-deserialize-001">
+            <ee:variables>
+                <ee:set-variable variableName="reqPayload"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <!-- Seguridad: quien otorgó los días es el usuario del token (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-outbox-ctx-001" />
+        <set-variable variableName="reqPayload" doc:name="num_gerente = usuario" doc:id="bapi-outbox-gerente-001"
+            value="#[output application/java --- (vars.reqPayload - 'num_gerente') ++ { num_gerente: vars.callerCtx.personNumber }]" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-outbox-log-001"
+            message='#["Executing | " ++ flow.name ++ " | num_empleado=" ++ (vars.reqPayload.num_empleado default "") ++ " | correlation_id=" ++ (vars.reqPayload.correlation_id default "N/A")]' />
+
+        <try doc:name="Try SAPI Outbox Call" doc:id="bapi-outbox-try-001">
+            <http:request method="POST"
+                doc:name="POST Additional Days Outbox SAPI"
+                doc:id="bapi-sapi-outbox-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/additional-days/outbox">
+                <http:body><![CDATA[#[output application/json
+---
+vars.reqPayload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Content-Type"    : "application/json",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['SAPI-Vacaciones unavailable for outbox: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['SAPI-Vacaciones timed out for outbox: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Deserializar respuesta del SAPI antes del logger -->
+        <ee:transform doc:name="Deserialize SAPI Response" doc:id="bapi-outbox-deserialize-resp-001">
+            <ee:variables>
+                <ee:set-variable variableName="sapiResponse"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="bapi-outbox-log-002"
+            message='#["Completed | " ++ flow.name ++ " | success=" ++ (vars.sapiResponse.success default false) as String ++ " | status=" ++ (vars.sapiResponse.status default "UNKNOWN")]' />
+    </flow>
+</mule>

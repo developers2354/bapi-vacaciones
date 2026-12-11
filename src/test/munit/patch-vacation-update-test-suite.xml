@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+        http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <munit:config name="bapi-patch-vacation-update-test-config"/>
+
+    <flow name="mock-sapi-conflict-as-unknown-flow">
+        <set-payload mimeType="application/json" value='#[output application/json --- {
+            error: {
+                id: "API-012",
+                code: 4012,
+                title: "CONFLICT",
+                message: "Solo se pueden modificar solicitudes de vacaciones pendientes."
+            }
+        }]' />
+        <raise-error type="MOCK:UNKNOWN" description="HTTP status 409"/>
+    </flow>
+
+    <munit:test name="employee-update-keeps-current-response-and-does-not-approve-test"
+                description="Sin createdBy se conserva EMPLOYEE y no se llama a vacations/action.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;f8f7464b-0811-4b6b-beb8-7b4d386f55cb&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        data: {
+                            status: "SUCCESS",
+                            message: "Solicitud de vacaciones actualizada correctamente en Oracle HCM.",
+                            agregadas: 1,
+                            eliminadas: 1,
+                            actualizadas: 0
+                        },
+                        meta: { status: "SUCCESS" }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Employee Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio de fechas",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:assert-that expression="#[payload.data.agregadas]" is="#[MunitTools::equalTo(1)]"/>
+            <munit-tools:assert-that expression="#[payload.data.approvalStatus?]" is="#[MunitTools::equalTo(false)]"/>
+            <munit-tools:assert-that expression="#[payload.data.approvalJobId?]" is="#[MunitTools::equalTo(false)]"/>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;bapi-update-request-autoapprove-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="manager-update-starts-approve-and-keeps-current-response-test"
+                description="MANAGER actualiza y dispara APPROVE sin exponer jobId en la respuesta.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;f8f7464b-0811-4b6b-beb8-7b4d386f55cb&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        data: {
+                            status: "SUCCESS",
+                            message: "Solicitud de vacaciones actualizada correctamente en Oracle HCM.",
+                            agregadas: 1,
+                            eliminadas: 0,
+                            actualizadas: 0
+                        },
+                        meta: { status: "SUCCESS" }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;bapi-update-request-autoapprove-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        data: { response: { status: "ACCEPTED", jobId: "vac_action_300004891774776_1" } }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio autorizado",
+                    createdBy: "MANAGER",
+                    managerId: "300000000000102",
+                    managerName: "Nombre del gerente",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:assert-that expression="#[payload.data.approvalStatus?]" is="#[MunitTools::equalTo(false)]"/>
+            <munit-tools:assert-that expression="#[payload.data.approvalJobId?]" is="#[MunitTools::equalTo(false)]"/>
+            <munit-tools:verify-call processor="http:request" times="1">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;bapi-update-request-autoapprove-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="manager-update-without-required-manager-data-is-bad-request-test"
+                description="MANAGER requiere managerId y managerName antes de llamar al SAPI."
+                expectedErrorType="APP:BAD_REQUEST">
+        <munit:execution>
+            <munit:set-event doc:name="Set Invalid Manager Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio incompleto",
+                    createdBy: "MANAGER",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+    </munit:test>
+
+    <munit:test name="vacation-update-with-invalid-created-by-is-bad-request-test"
+                description="Un createdBy distinto de EMPLOYEE o MANAGER se rechaza antes de modificar."
+                expectedErrorType="APP:BAD_REQUEST">
+        <munit:execution>
+            <munit:set-event doc:name="Set Invalid Creator Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio inválido",
+                    createdBy: "ADMIN",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+    </munit:test>
+
+    <munit:test name="manager-update-without-job-id-returns-partial-success-test"
+                description="La actualización no se revierte cuando el job de APPROVE no inicia.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;f8f7464b-0811-4b6b-beb8-7b4d386f55cb&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        data: { status: "SUCCESS", message: "Actualizada", agregadas: 0, eliminadas: 0, actualizadas: 1 },
+                        meta: { status: "SUCCESS" }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;bapi-update-request-autoapprove-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        data: { response: { status: "ACCEPTED", jobId: null } }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Update Without Job">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio autorizado",
+                    createdBy: "MANAGER",
+                    managerId: "300000000000102",
+                    managerName: "Nombre del gerente",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('PARTIAL_SUCCESS')]"/>
+            <munit-tools:assert-that expression="#[payload.data.actualizadas]" is="#[MunitTools::equalTo(1)]"/>
+            <munit-tools:assert-that expression="#[payload.data.message contains 'autorizarse manualmente']" is="#[MunitTools::equalTo(true)]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="sapi-conflict-reported-as-mule-unknown-propagates-409-test"
+                description="Un 409 del SAPI conserva CONFLICT aunque el HTTP requester lo clasifique como UNKNOWN.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;f8f7464b-0811-4b6b-beb8-7b4d386f55cb&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-call flow="mock-sapi-conflict-as-unknown-flow"/>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Authorized Vacation Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004892006607",
+                    personId: "300000000000101",
+                    comments: "Intento no permitido",
+                    dates: [{ date: "2026-09-25", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <try>
+                <flow-ref name="patch-vacation-update-flow"/>
+                <error-handler>
+                    <on-error-continue type="APP:DOWNSTREAM_ERROR">
+                        <set-variable variableName="capturedErrorType" value="#[error.errorType.identifier]"/>
+                    </on-error-continue>
+                </error-handler>
+            </try>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.capturedErrorType]" is="#[MunitTools::equalTo('DOWNSTREAM_ERROR')]"/>
+            <munit-tools:assert-that expression="#[vars.downstreamHttpStatus]" is="#[MunitTools::equalTo('CONFLICT')]"/>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;bapi-update-request-autoapprove-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+</mule>

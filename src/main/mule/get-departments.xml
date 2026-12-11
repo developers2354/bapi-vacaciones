@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/employee/departments?personId={personId}&assignmentId={assignmentId}
+        Orquesta la consulta de departamentos hacia SAPI-Oracle.
+        Listener propio (bypass APIKit) para endpoints nuevos no publicados en Exchange.
+    -->
+    <flow name="bapi-get-departments-flow" doc:id="bapi-get-departments-001">
+        <!-- Seguridad: departamentos de sí mismo, de un gerente al que suple o de su jerarquía (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-dep-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.queryParams.personId default '']" doc:name="Objetivo" doc:id="bapi-dep-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-dep-relation-001" />
+
+
+        <!-- Sin listener: enrutado por APIKit → get:\employee\departments:bapi-vacaciones-config -->
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-log-start-dept-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.queryParams.personId default "") ++ " | assignmentId=" ++ (attributes.queryParams.assignmentId default "")]' />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="bapi-var-dept-personid-001" />
+        <set-variable variableName="assignmentId"
+            value="#[attributes.queryParams.assignmentId default '']"
+            doc:name="Set assignmentId" doc:id="bapi-var-dept-assignid-001" />
+
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-try-dept-001">
+            <http:request method="GET" doc:name="GET Departments SAPI" doc:id="bapi-sapi-dept-001"
+                config-ref="HTTP_Request_SAPI_Oracle"
+                path="/employee/departments">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+	"personId"     : vars.personId,
+	"assignmentId" : vars.assignmentId
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-transform-dept-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-log-resp-dept-001"
+            message="Response -> #[payload]" />
+    </flow>
+</mule>

@@ -1,0 +1,553 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <!--
+        BAPI - GET /vacations/details?absenceId=X&personId=Y&managerId=Z&role=MANAGER|EMPLOYEE|SUBSTITUTE
+        Bifurca según el rol:
+          - MANAGER | SUBSTITUTE: devuelve estructura tipo summary (periodos + totales + empalmes del equipo)
+            (requiere managerId + assignmentId + legalEntityId)
+          - EMPLOYEE: devuelve array con SOLO el detalle de la ausencia específica (sin empalmes)
+    -->
+    <flow name="get-vacation-details-flow">
+        <!-- Seguridad: detalle de una ausencia propia o de su equipo (dueño según Oracle) (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-vdet-ctx-001" />
+        <set-variable variableName="absenceIdToCheck" value="#[vars.absenceId default (attributes.queryParams.absenceId default '')]" doc:name="absenceId" doc:id="bapi-vdet-absid-001" />
+        <flow-ref name="bapi-load-absence-subflow" doc:name="Ausencia en Oracle" doc:id="bapi-vdet-abs-001" />
+        <set-variable variableName="targetPersonId" value="#[vars.absenceInfo.personId]" doc:name="Objetivo" doc:id="bapi-vdet-target-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-vdet-relation-001" />
+        <!-- Seguridad: los empalmes (overlaps) muestran el equipo de managerId; solo el propio o de su jerarquía -->
+        <choice doc:name="¿Vista de gerente?" doc:id="bapi-vdet-mgr-choice-001">
+            <when expression="#[(['MANAGER', 'SUBSTITUTE'] contains upper((attributes.queryParams.role default 'EMPLOYEE') as String)) and !isEmpty(attributes.queryParams.managerId default '')]">
+                <set-variable variableName="targetPersonId" value="#[attributes.queryParams.managerId]" doc:name="Gerente" doc:id="bapi-vdet-mgr-target-001" />
+                <set-variable variableName="relationAllowSelf" value="#[true]" doc:name="Propio permitido" doc:id="bapi-vdet-mgr-self-001" />
+                <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el gerente?" doc:id="bapi-vdet-mgr-relation-001" />
+            </when>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-log-start-vdet-001"
+            message='#["Executing | " ++ flow.name ++ " | absenceId=" ++ (vars.absenceId default "") ++ " | personId=" ++ (vars.personId default "") ++ " | role=" ++ (vars.role default "EMPLOYEE")]' />
+
+
+        <!-- Validación de formato: los IDs deben ser numéricos. IDs basura → 400 limpio
+             (no se llega a Oracle ni a los enriquecimientos). Para MANAGER/SUBSTITUTE también
+             se exigen managerId/assignmentId/legalEntityId numéricos. -->
+        <choice doc:name="Validar IDs numéricos" doc:id="bapi-vdet-validate-ids-001">
+            <when expression="#[%dw 2.0
+output application/java
+fun esNum(v) = do {
+    var s = (v default '') as String
+    ---
+    !isEmpty(s) and (s matches /^[0-9]+$/)
+}
+var role = vars.role default 'EMPLOYEE'
+---
+not (esNum(vars.absenceId) and esNum(vars.personId) and (if (role == 'MANAGER' or role == 'SUBSTITUTE') (esNum(vars.managerId) and esNum(vars.assignmentId) and esNum(vars.legalEntityId)) else true))]">
+                <set-variable variableName="downstreamHttpStatus" value="BAD_REQUEST" doc:name="Status BAD_REQUEST" doc:id="bapi-vdet-validate-status-001"/>
+                <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+var role = vars.role default 'EMPLOYEE'
+---
+write({ error: { id: 'API-400', code: 4000, title: 'BAD_REQUEST', message: 'Parámetros inválidos.', description: 'Se esperan IDs numéricos: absenceId, personId' ++ (if (role == 'MANAGER' or role == 'SUBSTITUTE') ', managerId, assignmentId, legalEntityId' else '') } }, 'application/json')]" doc:name="Build 400 body" doc:id="bapi-vdet-validate-body-001"/>
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="Parámetros inválidos: se esperan IDs numéricos"/>
+            </when>
+        </choice>
+
+        <!-- Bifurcación por rol -->
+        <choice doc:name="Route by role" doc:id="bapi-choice-vdet-role-001">
+
+            <!-- ═══════════════════════════════════════════════════════════════
+                 MANAGER: schedule del colaborador + empalmes del equipo
+                 ═══════════════════════════════════════════════════════════════ -->
+            <when expression="#[vars.role == 'MANAGER' or vars.role == 'SUBSTITUTE']">
+
+                <!-- NÚCLEO (antes del scatter-gather): detalle de la ausencia por absenceId.
+                     Si falla, se PROPAGA el error real (no fail-open). Los enriquecimientos del SG
+                     siguen fail-open. Se guarda en vars.mgrDetailResponse vía target. -->
+                <try doc:name="Try GET Absence Detail (core)" doc:id="bapi-try-vdet-mgr-detail-core-001">
+                    <http:request method="GET" doc:name="GET Absence Details (core)" doc:id="bapi-sapi-vdet-mgr-detail-core-001"
+                        config-ref="HTTP_Request_SAPI_Oracle"
+                        path="/vacations/details"
+                        target="mgrDetailResponse">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "absenceId" : vars.absenceId,
+    "personId"  : vars.personId,
+    "limit"     : vars.limit default "60",
+    "offset"    : vars.offset default "0"
+}]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']" doc:name="Propagate detail error">
+                            <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), &quot;application/json&quot;)]" doc:name="Save Downstream Error"/>
+                            <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                            <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:CONNECTIVITY" doc:name="Connectivity">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT" doc:name="Timeout">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+
+                <!-- Scatter-gather: schedule + overlaps + types + histórico adicionales en paralelo -->
+                <scatter-gather doc:name="Parallel: Schedule + Overlaps + Types + AdditionalHistory" doc:id="bapi-sg-vdet-mgr-001">
+                    <!-- Ruta 1: schedule del colaborador para calcular totales agendados/autorizados -->
+                    <route>
+                        <try doc:name="Try GET Schedule" doc:id="bapi-try-vdet-mgr-sched-001">
+                            <http:request method="GET" doc:name="GET Vacation Schedule" doc:id="bapi-sapi-vdet-mgr-sched-001"
+                                config-ref="HTTP_Request_SAPI_Oracle"
+                                path="/vacations/schedule">
+                                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId,
+    "role"     : "MANAGER"
+}]]]></http:query-params>
+                            </http:request>
+                            <error-handler>
+                                <on-error-continue doc:name="Default empty schedule" doc:id="bapi-vdet-mgr-sched-err-001">
+                                    <set-payload value="#[output application/json --- []]"
+                                        doc:name="Default empty schedule" doc:id="bapi-vdet-mgr-sched-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                    <!-- Ruta 2: empalmes del equipo via BIP -->
+                    <route>
+                        <try doc:name="Try GET Overlaps" doc:id="bapi-try-vdet-mgr-overlaps-001">
+                            <http:request method="GET" doc:name="GET Overlaps" doc:id="bapi-sapi-vdet-mgr-overlaps-001"
+                                config-ref="HTTP_Request_SAPI_Oracle"
+                                path="/vacations/overlaps">
+                                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId"  : vars.personId,
+    "managerId" : vars.managerId
+}]]]></http:query-params>
+                            </http:request>
+                            <error-handler>
+                                <!-- Empalmes NO es fail-open: se captura el error en un sentinel para
+                                     propagarlo DESPUÉS del scatter-gather (no se puede raise dentro de la
+                                     ruta sin disparar COMPOSITE_ROUTING). -->
+                                <on-error-continue type="ANY" doc:name="Capture overlaps error" doc:id="bapi-vdet-mgr-overlaps-err-001">
+                                    <set-payload value="#[%dw 2.0
+output application/json
+---
+{ sgError: true, status: (error.errorType.identifier default 'INTERNAL_SERVER_ERROR'), body: write((error.errorMessage.payload default {}), 'application/json') }]"
+                                        doc:name="Overlaps error sentinel" doc:id="bapi-vdet-mgr-overlaps-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                    <!-- Ruta 4: [NUEVO] histórico de días adicionales del año actual desde PostgreSQL -->
+                    <route>
+                        <try doc:name="Try GET Additional Days History" doc:id="bapi-try-vdet-mgr-addhist-001">
+                            <http:request method="GET"
+                                doc:name="GET Additional Days History SAPI"
+                                doc:id="bapi-sapi-vdet-mgr-addhist-001"
+                                config-ref="HTTP_Request_SAPI_Vacaciones"
+                                path="/additional-days/history/{personId}">
+                                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                                <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId" : vars.personId
+}]]]></http:uri-params>
+                                <!-- Sin query param year → usa el año actual por defecto en el SAPI -->
+                            </http:request>
+                            <error-handler>
+                                <!-- Circuit Breaker: si el SAPI no está disponible, retorna 0 sin bloquear el flujo -->
+                                <on-error-continue type="ANY" doc:name="Default 0 adicionales on error" doc:id="bapi-vdet-mgr-addhist-err-001">
+                                    <logger level="WARN" doc:name="Warn Additional History"
+                                        doc:id="bapi-vdet-mgr-addhist-warn-001"
+                                        message='#["WARN | " ++ flow.name ++ " | additional-days/history failed, num_adicionalesagregadas=0 | personId=" ++ (vars.personId default "") ++ " | " ++ (error.description default "")]' />
+                                    <set-payload value="#[output application/json --- { num_adicionalesagregadas: 0, anio: 0, num_asignaciones: 0 }]"
+                                        doc:name="Default 0 adicionales" doc:id="bapi-vdet-mgr-addhist-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                    <!-- Ruta 3: tipos de vacaciones + balance (diasDisponibles) — replica lógica del get-vacation-types-flow -->
+                    <route>
+                        <try doc:name="Try GET Types+Balance" doc:id="bapi-try-vdet-mgr-types-001">
+                            <http:request method="GET" doc:name="GET /vacations/types SAPI" doc:id="bapi-sapi-vdet-mgr-types-001"
+                                config-ref="HTTP_Request_SAPI_Oracle"
+                                path="/vacations/types"
+                                target="detTypesRaw">
+                                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "personId"      : vars.personId,
+    "assignmentId"  : vars.assignmentId,
+    "legalEntityId" : vars.legalEntityId
+}]]]></http:query-params>
+                            </http:request>
+                            <parallel-foreach doc:name="Parallel Balance per Type" doc:id="bapi-vdet-mgr-types-pf-001"
+                                collection="#[vars.detTypesRaw default []]"
+                                maxConcurrency="8">
+                                <try doc:name="Try Balance" doc:id="bapi-vdet-mgr-types-try-bal-001">
+                                    <http:request method="POST" doc:name="POST /vacations/balance" doc:id="bapi-vdet-mgr-types-req-bal-001"
+                                        config-ref="HTTP_Request_SAPI_Oracle"
+                                        path="/vacations/balance">
+                                        <http:body><![CDATA[#[output application/json
+---
+{
+    "personId"      : vars.personId,
+    "assignmentId"  : vars.assignmentId,
+    "legalEntityId" : vars.legalEntityId,
+    "absenceTypeId" : payload.id
+}]]]></http:body>
+                                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Content-Type"    : "application/json",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                                    </http:request>
+                                    <error-handler>
+                                        <on-error-continue type="ANY">
+                                            <set-payload value="#[output application/json --- { days: 0 }]" doc:name="Default Balance 0"/>
+                                        </on-error-continue>
+                                    </error-handler>
+                                </try>
+                            </parallel-foreach>
+                            <!-- Merge types + balance into array with diasDisponibles -->
+                            <ee:transform doc:name="Merge Types+Balance" doc:id="bapi-vdet-mgr-types-merge-001">
+                                <ee:message>
+                                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+(vars.detTypesRaw default []) map (tipo, idx) -> {
+    "id"              : (tipo.id default "") as String,
+    "name"            : (tipo.name default "") as String,
+    "diasDisponibles" : ((payload[idx].payload.days default 0) as Number)
+}]]></ee:set-payload>
+                                </ee:message>
+                            </ee:transform>
+                            <error-handler>
+                                <!-- Si absenceTypesLOV (types) devuelve 400 (personId inválido), se captura en
+                                     sentinel para propagar el error real DESPUÉS del scatter-gather.
+                                     (Los fallos de balance por tipo se manejan dentro → days:0, fail-open.) -->
+                                <on-error-continue type="ANY" doc:name="Types error sentinel" doc:id="bapi-vdet-mgr-types-err-001">
+                                    <set-payload value="#[%dw 2.0
+output application/json
+---
+{ sgError: true, status: (error.errorType.identifier default 'INTERNAL_SERVER_ERROR'), body: write((error.errorMessage.payload default {}), 'application/json') }]"
+                                        doc:name="Types error sentinel" doc:id="bapi-vdet-mgr-types-default-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                </scatter-gather>
+
+                <!-- EMPALMES no es fail-open: si la ruta de overlaps dejó el sentinel de error,
+                     propagar el error real (con el body de Oracle/BIP). Los saldos SÍ siguen fail-open. -->
+                <choice doc:name="¿Empalmes fallaron?" doc:id="bapi-vdet-mgr-ovl-check-001">
+                    <when expression="#[payload.'1'.payload.sgError default false]">
+                        <set-variable variableName="downstreamErrorBody" value="#[payload.'1'.payload.body default '{}']" doc:name="Overlaps error body" doc:id="bapi-vdet-mgr-ovl-errbody-001"/>
+                        <set-variable variableName="downstreamHttpStatus" value="#[payload.'1'.payload.status default 'INTERNAL_SERVER_ERROR']" doc:name="Overlaps error status" doc:id="bapi-vdet-mgr-ovl-errstatus-001"/>
+                        <raise-error type="APP:DOWNSTREAM_ERROR" description="#['No se pudieron obtener los empalmes del equipo']"/>
+                    </when>
+                </choice>
+
+                <!-- TYPES (absenceTypesLOV): si dio 400 (personId inválido), propagar el error real de Oracle.
+                     Los saldos por tipo (balance) siguen fail-open dentro de la ruta. -->
+                <choice doc:name="¿Types falló?" doc:id="bapi-vdet-mgr-types-check-001">
+                    <when expression="#[payload.'3'.payload.sgError default false]">
+                        <set-variable variableName="downstreamErrorBody" value="#[payload.'3'.payload.body default '{}']" doc:name="Types error body" doc:id="bapi-vdet-mgr-types-errbody-001"/>
+                        <set-variable variableName="downstreamHttpStatus" value="#[payload.'3'.payload.status default 'INTERNAL_SERVER_ERROR']" doc:name="Types error status" doc:id="bapi-vdet-mgr-types-errstatus-001"/>
+                        <raise-error type="APP:DOWNSTREAM_ERROR" description="#['No se pudieron obtener los tipos de vacaciones del colaborador']"/>
+                    </when>
+                </choice>
+
+                <!-- Extraer resultados del scatter-gather (enriquecimientos, fail-open)
+                     Ruta 0 → schedule
+                     Ruta 1 → overlaps
+                     Ruta 2 → additional-days history
+                     Ruta 3 → types + balance
+                     (el detalle NÚCLEO ya está en vars.mgrDetailResponse, llamado antes del SG)
+                -->
+                <set-variable variableName="mgrScheduleResponse"
+                    value="#[payload.'0'.payload]"
+                    doc:name="Extract mgrScheduleResponse"  doc:id="bapi-sg-vdet-mgr-extract-sched-001" />
+                <set-variable variableName="mgrOverlapsResponse"
+                    value="#[payload.'1'.payload.data.response default []]"
+                    doc:name="Extract mgrOverlapsResponse" doc:id="bapi-sg-vdet-mgr-extract-ovl-001" />
+                <set-variable variableName="mgrAddHistoryResponse"
+                    value="#[payload.'2'.payload]"
+                    doc:name="Extract mgrAddHistoryResponse" doc:id="bapi-sg-vdet-mgr-extract-addhist-001" />
+                <set-variable variableName="mgrTypesResponse"
+                    value="#[payload.'3'.payload]"
+                    doc:name="Extract mgrTypesResponse" doc:id="bapi-sg-vdet-mgr-extract-types-001" />
+                <!-- mgrDetailResponse ya viene de la llamada NÚCLEO previa al scatter-gather (target). -->
+
+                <ee:transform doc:name="Build Manager Summary" doc:id="bapi-transform-vdet-mgr-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+import lookupColor from dw::StatusColors
+output application/json
+
+// ── Schedule del colaborador (para totales agendados/autorizados/porAutorizar) ─
+var schedule = if (vars.mgrScheduleResponse is Array) vars.mgrScheduleResponse
+               else if (vars.mgrScheduleResponse != null) [vars.mgrScheduleResponse]
+               else []
+
+// ── Totales con reduce sobre el schedule ────────────────────────────────────
+var estatusQueAgendan = ["Completada", "Pendiente", "Autorizada", "En proceso"]
+
+var totales = if (isEmpty(schedule)) { diasPorAutorizar: 0.0, diasAutorizados: 0.0, diasAgendados: 0.0 }
+else schedule reduce ((item, acc = { diasPorAutorizar: 0.0, diasAutorizados: 0.0, diasAgendados: 0.0 }) -> do {
+    var colorInfo      = lookupColor(item.absenceDispStatus default item.status default "")
+    var dias           = (item.duration default 0) as Number
+    var estatus        = colorInfo.nom_estatus default ""
+    var esAgendado     = estatusQueAgendan contains estatus
+    var esPorAutorizar = estatus == "Pendiente"
+    var esAutorizado   = ["Autorizada", "Completada", "En proceso"] contains estatus
+    ---
+    {
+        diasPorAutorizar: acc.diasPorAutorizar + (if (esPorAutorizar) dias else 0.0),
+        diasAutorizados:  acc.diasAutorizados  + (if (esAutorizado)   dias else 0.0),
+        diasAgendados:    acc.diasAgendados    + (if (esAgendado)     dias else 0.0)
+    }
+})
+
+// ── Tipos de vacaciones: single-pass reduce (igual que xapi summary) ─────────
+// num_diasvacaciones = suma total de diasDisponibles de todos los tipos
+// num_adicionales    = días de tipos cuyo nombre contiene "adicional"
+// num_decision       = días de tipos cuyo nombre contiene "antig" (antigüedad)
+var types = if (vars.mgrTypesResponse is Array) vars.mgrTypesResponse else []
+
+var tiposTotales = if (isEmpty(types)) { total: 0.0, adicionales: 0.0, antiguedad: 0.0 }
+else types reduce ((item, acc = { total: 0.0, adicionales: 0.0, antiguedad: 0.0 }) -> do {
+    var nombre = lower(item.name default "")
+    var dias   = (item.diasDisponibles default 0) as Number
+    ---
+    {
+        total:      acc.total      + dias,
+        adicionales: acc.adicionales + (if (nombre contains "adicional") dias else 0.0),
+        antiguedad:  acc.antiguedad  + (if (nombre contains "antig")     dias else 0.0)
+    }
+})
+
+// ── Empalmes del equipo: filtrar por absenceId ───────────────────────────────
+var allOverlaps = if (vars.mgrOverlapsResponse is Array) vars.mgrOverlapsResponse else []
+
+var empalmesFiltrados = allOverlaps filter (
+    ($.iduFolio as String default "") == (vars.absenceId as String default "")
+)
+
+// ── Mapear cada empalme a un periodo ────────────────────────────────────────
+var periodos = empalmesFiltrados map (row) -> do {
+    var fecIni = if ((row.startDate default "") contains "T")
+                     (row.startDate splitBy "T")[0]
+                 else (row.startDate default "")
+    var fecFin = if ((row.endDate default "") contains "T")
+                     (row.endDate splitBy "T")[0]
+                 else (row.endDate default "")
+
+    var dtIni  = fecIni as Date {format: "yyyy-MM-dd"}
+    var dtFin  = fecFin as Date {format: "yyyy-MM-dd"}
+    var dias   = ((dtFin - dtIni) as Number {unit: "days"}) + 1
+
+    var colorInfo     = lookupColor(row.statusMarca default "")
+    var personNum     = row.numEmpmarca as String default ""
+    var personIdMarca = row.personIdMarca as String default ""
+    ---
+    {
+        "num_dias"    : dias as String ++ " día" ++ (if (dias == 1) "" else "s"),
+        "fec_fin"     : fecFin,
+        "fec_ini"     : fecIni,
+        "color"       : colorInfo.des_color,
+        "colorletra"  : colorInfo.des_colorletra,
+        "idu_estatus" : colorInfo.idu_estatus,
+        "nom_estatus" : colorInfo.nom_estatus,
+        "num_empleado": personNum as Number default 0,
+        "nom_empleado": row.nomEmpmarca default "",
+        "fotoperfil"  : personIdMarca,
+        "idu_folio"   : (row.iduFolioMarca default 0) as Number default 0
+    }
+}
+
+// ── Días adicionales agregados por el gerente en el año actual (desde PostgreSQL) ──
+var addHistory = vars.mgrAddHistoryResponse
+var numAdicionalesAgregadas = (addHistory.num_adicionalesagregadas default 0) as Number
+
+// ── Detalle de la ausencia específica (cabecera por absenceId desde Oracle) ──
+var detailRaw = if (vars.mgrDetailResponse is Array) vars.mgrDetailResponse
+                else if (vars.mgrDetailResponse != null) [vars.mgrDetailResponse]
+                else []
+var detailItem = detailRaw[0]
+var detailColorInfo = if (detailItem != null) lookupColor(detailItem.des_estatus default "") else {}
+// Función para quitar el nombre del día: "Lunes, 27-07-2026" → "27-07-2026"
+fun soloFecha(f: String) = if (f contains ",") trim((f splitBy ",")[1]) else f
+
+// Función para normalizar días: "1 Days" → "1 día", "3 Days" → "3 días"
+fun normalizaDias(d: String) = do {
+    var num = trim((d splitBy " ")[0]) default "0"
+    ---
+    num ++ (if (num == "1") " día" else " días")
+}
+
+var detalle = if (detailItem == null) []
+else [{
+    "des_comentario" : detailItem.des_comentario default "",
+    "fec_fin"        : soloFecha(detailItem.fec_fin default ""),
+    "fec_ini"        : soloFecha(detailItem.fec_ini default ""),
+    "num_dias"       : normalizaDias(detailItem.num_dias default "0"),
+    "idu_estatus"    : detailColorInfo.idu_estatus default (detailItem.idu_estatus default 1),
+    "des_estatus"    : detailColorInfo.nom_estatus default (detailItem.des_estatus default "Pendiente"),
+    "color"          : detailColorInfo.des_color default (detailItem.color default "#FFA500"),
+    "colorletra"     : detailColorInfo.des_colorletra default (detailItem.colorletra default "#000000"),
+    "color_gerente"  : "#000000",
+    "idu_folio"      : (vars.absenceId default 0) as Number default 0,
+    "fec_estatus"    : soloFecha(detailItem.fec_estatus default ""),
+    "days"           : detailItem.days default []
+}]
+
+---
+{
+    "clv_mensaje"             : 0,
+    "num_diasporautorizar"    : totales.diasPorAutorizar,
+    "des_mensaje"             : "",
+    "num_diasvacaciones"      : tiposTotales.total,
+    "num_adicionales"         : tiposTotales.adicionales,
+    "num_diasautorizados"     : totales.diasAutorizados,
+    "num_decision"            : tiposTotales.antiguedad,
+    "detalle"                 : detalle,
+    "empalmes"                : periodos,
+    "num_adicionalesagregadas": numAdicionalesAgregadas,
+    "des_nota"                : "Calendario con días seleccionados por el colaborador"
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+
+            </when>
+
+            <!-- ═══════════════════════════════════════════════════════════════
+                 EMPLOYEE: devuelve array con detalle de la ausencia + overlaps
+                 ═══════════════════════════════════════════════════════════════ -->
+            <otherwise>
+
+                <!-- Llamada directa a Details (por absenceId) -->
+                <try doc:name="Try Details" doc:id="bapi-try-vdet-details-001">
+                    <http:request method="GET" doc:name="GET Absence Details" doc:id="bapi-sapi-vdet-details-001"
+                        config-ref="HTTP_Request_SAPI_Oracle"
+                        path="/vacations/details">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "absenceId" : vars.absenceId,
+    "personId"  : vars.personId,
+    "limit"     : vars.limit default "60",
+    "offset"    : vars.offset default "0"
+}]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <!-- NÚCLEO: el detalle es lo que pide este endpoint. Si el downstream falla,
+                             se PROPAGA con el body real (no se enmascara como []). -->
+                        <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']" doc:name="Propagate detail error" doc:id="bapi-vdet-details-err-001">
+                            <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), &quot;application/json&quot;)]" doc:name="Save Downstream Error"/>
+                            <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                            <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:CONNECTIVITY" doc:name="Connectivity">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT" doc:name="Timeout">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+
+                <!-- Format detail into final format -->
+                <ee:transform doc:name="Format Details" doc:id="bapi-transform-vdet-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+import lookupColor from dw::StatusColors
+output application/json
+
+// detailsResponse viene del sapi-oracle /vacations/details
+var details = if (payload is Array) payload
+              else if (payload != null) [payload]
+              else []
+
+// El primer (y único) elemento es la ausencia solicitada
+var item = details[0]
+
+// Lookup de color usando el estatus de Oracle
+var colorInfo = if (item != null) lookupColor(item.des_estatus default "") else {}
+
+---
+if (item == null) []
+else [{
+    "des_comentario" : item.des_comentario default "",
+    "fec_fin"        : item.fec_fin default "",
+    "color"          : colorInfo.des_color default (item.color default "#FFA500"),
+    "idu_estatus"    : colorInfo.idu_estatus default (item.idu_estatus default 1),
+    "colorletra"     : colorInfo.des_colorletra default (item.colorletra default "#000000"),
+    "idu_folio"      : (vars.absenceId default 0) as Number default 0,
+    "des_estatus"    : colorInfo.nom_estatus default (item.des_estatus default "Pendiente"),
+    "num_gerente"    : "",
+    "color_gerente"  : "#000000",
+    "num_dias"       : item.num_dias default "",
+    "idu_autorizo"   : 0,
+    "nom_gerente"    : "",
+    "fec_ini"        : item.fec_ini default "",
+    "fec_estatus"    : item.fec_estatus default "",
+    "days"           : item.days default []
+}]]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+
+            </otherwise>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Response" doc:id="bapi-log-resp-vdet-001"
+            message="Response -> #[payload]" />
+    </flow>
+</mule>

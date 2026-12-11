@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        BAPI - Portal de administración: acceso y permisos de Liquidaciones (Fase 2)
+          GET    /api/v1/portal/permissions                 → registros LIQUIDACIONES activos      (TERMINATION_GRANTS_WRITE)
+          PUT    /api/v1/portal/permissions/{numEmpleado}   → alta/actualización LIQUIDACIONES     (TERMINATION_GRANTS_WRITE)
+          DELETE /api/v1/portal/permissions/{numEmpleado}   → baja LIQUIDACIONES                   (TERMINATION_GRANTS_WRITE)
+
+        El rol y los permisos del usuario de la sesión se entregan en GET /employee/{num}
+        (roles[], permisos[]; get-employee-info.xml).
+
+        Reglas (seguridad):
+          - Identidad SOLO desde x-caller-email (lo pone xapi a partir del token).
+          - Por API solo se gestiona el rol LIQUIDACIONES; ADMIN_PERSONAL solo por base de datos.
+          - Nadie puede modificar sus propios permisos.
+          - otorgadoPor = número de empleado del usuario de la sesión (nunca del body).
+    -->
+
+    <!-- ── GET /portal/permissions ── -->
+    <flow name="bapi-get-portal-permissions-flow" doc:id="bapi-portal-list-001">
+        <set-variable variableName="requiredPermission" value="TERMINATION_GRANTS_WRITE" doc:name="Set requiredPermission" doc:id="bapi-portal-list-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Permission" doc:id="bapi-portal-list-authz-001" />
+        <try doc:name="Try SAPI List" doc:id="bapi-portal-list-try-001">
+            <http:request method="GET" doc:name="GET portal/permissions" doc:id="bapi-portal-list-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="/portal/permissions">
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{ "rol": "LIQUIDACIONES" }]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Pass-through List" doc:id="bapi-portal-list-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+if (payload is Array) payload else []]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ── PUT /portal/permissions/{numEmpleado} ── -->
+    <flow name="bapi-put-portal-permission-flow" doc:id="bapi-portal-put-001">
+        <set-variable variableName="portalTargetNum" value="#[(attributes.uriParams.numEmpleado default '') as String]" doc:name="Set portalTargetNum" doc:id="bapi-portal-put-target-001" />
+        <set-variable variableName="portalBody" value="#[payload default {}]" doc:name="Save Body" doc:id="bapi-portal-put-body-001" />
+        <flow-ref name="bapi-portal-guard-target-subflow" doc:name="Guard Target" doc:id="bapi-portal-put-guard-001" />
+
+        <ee:transform doc:name="Validate Body" doc:id="bapi-portal-put-validate-001">
+            <ee:variables>
+                <ee:set-variable variableName="portalBodyError"><![CDATA[%dw 2.0
+output application/java
+var b = vars.portalBody
+---
+if (!(b is Object)) "El body debe ser un objeto JSON."
+else if (!(b.puedeVerBajas is Boolean)) "puedeVerBajas es obligatorio (true o false)."
+else if (b.nombrePersona != null and (!(b.nombrePersona is String) or sizeOf(b.nombrePersona as String) > 255)) "nombrePersona debe ser texto de máximo 255 caracteres."
+else if (b.personId != null and !((b.personId as String) matches /^\d{1,50}$/)) "personId debe ser numérico."
+else null]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <choice doc:name="¿Body válido?" doc:id="bapi-portal-put-choice-001">
+            <when expression="#[vars.portalBodyError != null]">
+                <raise-error type="APP:BAD_REQUEST" description="#[vars.portalBodyError]" doc:name="Raise Bad Request" doc:id="bapi-portal-put-400-001" />
+            </when>
+        </choice>
+
+        <try doc:name="Try SAPI Put" doc:id="bapi-portal-put-try-001">
+            <http:request method="PUT" doc:name="PUT portal/permissions/{n}" doc:id="bapi-portal-put-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="#['/portal/permissions/' ++ vars.portalTargetNum]">
+                <http:body><![CDATA[#[output application/json
+var b = vars.portalBody
+---
+{
+    rol           : "LIQUIDACIONES",
+    puedeVerBajas : b.puedeVerBajas as Boolean,
+    nombrePersona : b.nombrePersona default null,
+    personId      : b.personId default null,
+    otorgadoPor   : vars.caller.workerNumber
+}]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId, "Content-Type": "application/json" }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <flow-ref name="bapi-portal-evict-target-subflow" doc:name="Evict Cache" doc:id="bapi-portal-put-evict-001" />
+        <logger level="INFO" doc:name="Logger Granted" doc:id="bapi-portal-put-log-001"
+            message='#[output application/java --- "PORTAL PERMISOS | ALTA/CAMBIO | destino=" ++ vars.portalTargetNum ++ " | otorgadoPor=" ++ vars.caller.workerNumber ++ " | puedeVerBajas=" ++ ((vars.portalBody.puedeVerBajas default false) as String)]' />
+        <ee:transform doc:name="Pass-through" doc:id="bapi-portal-put-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ── DELETE /portal/permissions/{numEmpleado} ── -->
+    <flow name="bapi-delete-portal-permission-flow" doc:id="bapi-portal-del-001">
+        <set-variable variableName="portalTargetNum" value="#[(attributes.uriParams.numEmpleado default '') as String]" doc:name="Set portalTargetNum" doc:id="bapi-portal-del-target-001" />
+        <flow-ref name="bapi-portal-guard-target-subflow" doc:name="Guard Target" doc:id="bapi-portal-del-guard-001" />
+        <try doc:name="Try SAPI Delete" doc:id="bapi-portal-del-try-001">
+            <http:request method="DELETE" doc:name="DELETE portal/permissions/{n}" doc:id="bapi-portal-del-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="#['/portal/permissions/' ++ vars.portalTargetNum]">
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="#['El colaborador ' ++ vars.portalTargetNum ++ ' no tiene un permiso activo.']" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <flow-ref name="bapi-portal-evict-target-subflow" doc:name="Evict Cache" doc:id="bapi-portal-del-evict-001" />
+        <logger level="INFO" doc:name="Logger Revoked" doc:id="bapi-portal-del-log-001"
+            message='#[output application/java --- "PORTAL PERMISOS | BAJA | destino=" ++ vars.portalTargetNum ++ " | por=" ++ vars.caller.workerNumber]' />
+        <ee:transform doc:name="Pass-through" doc:id="bapi-portal-del-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!--
+        Reglas comunes de PUT/DELETE. Entrada: vars.portalTargetNum
+          1. El caller debe tener TERMINATION_GRANTS_WRITE.
+          2. numEmpleado numérico.
+          3. No puede ser el propio caller.
+          4. El destino no puede ser ADMIN_PERSONAL (esos solo se gestionan por base de datos).
+    -->
+    <sub-flow name="bapi-portal-guard-target-subflow" doc:id="bapi-portal-guard-001">
+        <set-variable variableName="requiredPermission" value="TERMINATION_GRANTS_WRITE" doc:name="Set requiredPermission" doc:id="bapi-portal-guard-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Permission" doc:id="bapi-portal-guard-authz-001" />
+        <choice doc:name="Reglas de destino" doc:id="bapi-portal-guard-choice-001">
+            <when expression="#[!(vars.portalTargetNum matches /^\d{1,50}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="numEmpleado debe ser numérico." doc:name="Raise Bad Number" doc:id="bapi-portal-guard-400-001" />
+            </when>
+            <when expression="#[vars.portalTargetNum == vars.caller.workerNumber]">
+                <raise-error type="APP:BAD_REQUEST" description="No puedes modificar tus propios permisos." doc:name="Raise Self" doc:id="bapi-portal-guard-self-001" />
+            </when>
+        </choice>
+        <set-variable variableName="portalLookupNum" value="#[vars.portalTargetNum]" doc:name="Set portalLookupNum" doc:id="bapi-portal-guard-num-001" />
+        <flow-ref name="bapi-portal-sapi-get-access-subflow" doc:name="GET permisos destino" doc:id="bapi-portal-guard-get-001" />
+        <choice doc:name="¿Destino es admin?" doc:id="bapi-portal-guard-admin-001">
+            <when expression="#[(vars.portalLookup.rol default '') == 'ADMIN_PERSONAL']">
+                <raise-error type="APP:FORBIDDEN" description="Los administradores del portal solo se gestionan desde la base de datos." doc:name="Raise Admin Target" doc:id="bapi-portal-guard-403-001" />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- Quita de la caché los permisos del destino para que el cambio aplique de inmediato -->
+    <sub-flow name="bapi-portal-evict-target-subflow" doc:id="bapi-portal-evict-001">
+        <try doc:name="Try Evict" doc:id="bapi-portal-evict-try-001">
+            <os:remove key="#[vars.portalTargetNum]" objectStore="Portal_Access_Store" doc:name="Remove Access Cache" doc:id="bapi-portal-evict-remove-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Not Cached" doc:id="bapi-portal-evict-nf-001">
+                    <logger level="DEBUG" doc:id="bapi-portal-evict-log-001" message="#['Portal access cache: sin entrada para ' ++ vars.portalTargetNum]" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+</mule>

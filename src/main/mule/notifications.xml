@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - Notificaciones
+        =====================
+        GET   /api/v1/notifications       → Delega al SAPI Vacaciones (notificaciones del usuario del token)
+        PATCH /api/v1/notifications/read  → Delega al SAPI Vacaciones (marca las del usuario del token)
+    -->
+
+    <!-- ============================================================
+         GET /api/v1/notifications
+         Retorna las notificaciones no leídas del usuario del token.
+         ============================================================ -->
+    <flow name="bapi-get-notifications-flow" doc:id="bapi-notif-get-flow-001">
+        <!-- Seguridad: siempre las notificaciones del usuario del token (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-notif-get-ctx-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-notif-get-log-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ vars.callerCtx.personId]' />
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="bapi-notif-get-start-001" />
+
+        <set-variable variableName="personId"
+            value="#[vars.callerCtx.personId]"
+            doc:name="Set personId" doc:id="bapi-notif-get-var-001" />
+
+        <try doc:name="Try SAPI Vacaciones Notifications" doc:id="bapi-notif-get-try-001">
+            <http:request method="GET"
+                doc:name="GET Notifications (SAPI Vacaciones)"
+                doc:id="bapi-notif-get-sapi-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/notifications">
+                <http:query-params><![CDATA[#[output application/java --- {"personId": vars.personId}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), 'application/json')]" doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-notif-get-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="bapi-notif-get-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | personId=" ++ vars.personId]' />
+    </flow>
+
+    <!-- ============================================================
+         PATCH /api/v1/notifications/read?personId=X
+         Marca como leídas las notificaciones del usuario del token: todas, o solo ?id=N.
+         ============================================================ -->
+    <flow name="bapi-patch-notifications-read-flow" doc:id="bapi-notif-read-flow-001">
+        <!-- Seguridad: siempre las notificaciones del usuario del token (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-notif-read-ctx-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-notif-read-log-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ vars.callerCtx.personId]' />
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="bapi-notif-read-start-001" />
+
+        <set-variable variableName="personId"
+            value="#[vars.callerCtx.personId]"
+            doc:name="Set personId" doc:id="bapi-notif-read-var-001" />
+
+        <try doc:name="Try SAPI Vacaciones Notifications Read" doc:id="bapi-notif-read-try-001">
+            <http:request method="PATCH"
+                doc:name="PATCH Notifications Read (SAPI Vacaciones)"
+                doc:id="bapi-notif-read-sapi-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/notifications/read">
+                <http:query-params><![CDATA[#[output application/java --- {"personId": vars.personId} ++ (if (isEmpty(attributes.queryParams.id default '')) {} else {"id": attributes.queryParams.id})]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+output application/java
+---
+write((error.errorMessage.payload default {}), 'application/json')]" doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Pass-through Response" doc:id="bapi-notif-read-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="bapi-notif-read-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | personId=" ++ vars.personId]' />
+    </flow>
+
+</mule>

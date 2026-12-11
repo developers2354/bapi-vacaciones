@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="post-vacation-cancel-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Cancel Vacation Request"]' />
+        <!-- Seguridad: solo el dueño (según Oracle) cancela sus vacaciones. Cubre RF5: un jefe o
+             suplente no puede cancelar las del colaborador (security/caller-context.xml). -->
+        <set-variable variableName="cancelItems" value="#[if (payload is Array) payload else [payload]]" doc:name="Items" doc:id="bapi-cancel-items-001" />
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-cancel-ctx-001" />
+        <foreach collection="#[vars.cancelItems]" doc:name="Por ausencia" doc:id="bapi-cancel-foreach-001">
+            <set-variable variableName="absenceIdToCheck" value="#[payload.absenceId]" doc:name="absenceId" doc:id="bapi-cancel-absid-001" />
+            <flow-ref name="bapi-load-absence-subflow" doc:name="Ausencia en Oracle" doc:id="bapi-cancel-abs-001" />
+            <set-variable variableName="targetPersonId" value="#[vars.absenceInfo.personId]" doc:name="Dueño" doc:id="bapi-cancel-owner-001" />
+            <flow-ref name="bapi-assert-self-subflow" doc:name="¿Es el dueño?" doc:id="bapi-cancel-self-001" />
+        </foreach>
+        <set-payload value="#[output application/json --- vars.cancelItems map (($ - 'personId') ++ { personId: vars.callerCtx.personId })]" doc:name="personId = usuario" doc:id="bapi-cancel-pid-001" />
+        <try doc:name="Try" doc:id="bapi-cancel-try-001">
+            <http:request method="POST" doc:name="Request" doc:id="bapi-cancel-http-001" config-ref="HTTP_Request_SAPI_Oracle" path="/vacations/cancel">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"        : "local",
+    "Content-Type"   : "application/json",
+    "Accept-Language": "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="downstreamErrorBody" value='#[%dw 2.0
+output application/java
+var errBody = error.errorMessage.payload default null
+---
+if (errBody is String) errBody
+else if (errBody is Binary) (errBody as String {encoding: "UTF-8"})
+else if (errBody is Object or errBody is Array) write(errBody, "application/json")
+else if (errBody == null) "null"
+else "unavailable"]' doc:name="Save Downstream Error"/>
+                    <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                    <logger level="ERROR" doc:name="Downstream Error Detail" message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                    <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- El saldo del dueño cambió: se borra su caché de saldos (balances-cache.xml) -->
+        <set-variable variableName="balancesPersonId" value="#[vars.callerCtx.personId]" doc:name="Dueño (caché saldos)" doc:id="bapi-cancel-bal-owner-001" />
+        <flow-ref name="bapi-invalidate-balances-subflow" doc:name="Borrar caché de saldos" doc:id="bapi-cancel-bal-inv-001" />
+        <ee:transform doc:name="Transform Message" doc:id="bapi-cancel-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="DEBUG" doc:name="Logger" message="Response -> #[payload]" />
+    </flow>
+</mule>

@@ -1,0 +1,167 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <flow name="get-employee-info-flow">
+		<set-variable variableName="flowStart" value="#[now()]" doc:name="Set flowStart" doc:id="bapi-ei-flowstart-001" />
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Get Employee Info by Worker Number"]' />
+		
+		<!-- Extraer headers de Firebase -->
+		<set-variable variableName="firebaseToken" value="#[attributes.headers['x-firebase-token']]" doc:name="Set firebaseToken" doc:id="bapi-ei-firebase-token-001" />
+		<set-variable variableName="platform" value="#[attributes.headers['x-platform']]" doc:name="Set platform" doc:id="bapi-ei-platform-001" />
+		
+		<!-- Seguridad: solo el perfil propio (y el token de push solo se registra para el usuario del token).
+		     El número de la URL es el del token (workerNumber); en altas HCM difiere del personNumber (100…). -->
+		<flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-ei-ctx-001" />
+		<choice doc:name="¿Perfil propio?" doc:id="bapi-ei-self-001">
+			<when expression="#[!([vars.callerCtx.workerNumber, vars.callerCtx.personNumber] contains ((attributes.uriParams.workerNumber default '') as String))]">
+				<set-variable variableName="authzDenyReason" value="#['perfil de otro colaborador: ' ++ ((attributes.uriParams.workerNumber default '') as String)]" doc:name="Motivo" doc:id="bapi-ei-self-reason-001" />
+				<flow-ref name="bapi-authz-deny-subflow" doc:name="Negar" doc:id="bapi-ei-self-deny-001" />
+			</when>
+		</choice>
+		<set-variable variableName="stepStart" value="#[now()]" doc:name="Set stepStart" doc:id="bapi-ei-stepstart-001" />
+		<try doc:name="Try" doc:id="a14cec5c-a523-48a9-8dd6-aa2d79733857" >
+			<http:request method="GET" sendBodyMode="NEVER" doc:name="Request" doc:id="a80bdb08-54f6-4dac-bb87-17fde6080b4b" config-ref="HTTP_Request_SAPI_Oracle" path="/employee/{workerNumber}" >
+				<http:headers ><![CDATA[#[output application/java
+---
+{
+	"Referer" : "local",
+	"Content-Type" : "application/json",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+				<http:uri-params ><![CDATA[#[output application/java
+---
+{
+	"workerNumber" : vars.workerNumber
+}]]]></http:uri-params>
+				<http:query-params><![CDATA[#[output application/java
+---
+{
+	"includePhoto" : vars.includePhoto default "true",
+	// personId del usuario del token: sapi busca por PersonId (indexado) y no por WorkerNumber (sin índice)
+	"personId"     : vars.callerCtx.personId
+}]]]></http:query-params>
+			</http:request>
+		        <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                <set-variable variableName="downstreamErrorBody" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> write(error.errorMessage.payload, &quot;application/json&quot;)).result) default '{}']" doc:name="Save Downstream Error"/>
+                <set-variable variableName="downstreamHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Downstream HTTP Status"/>
+                <logger level="ERROR" doc:name="Downstream Error Detail" message='#[output application/java --- "DOWNSTREAM ERROR | " ++ flow.name ++ " | status=" ++ (error.errorType.identifier default "UNKNOWN") ++ " | body=" ++ (vars.downstreamErrorBody default "null")]' />
+                <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+		<set-variable variableName="assignmentNumber" value="#[payload.assignmentNumber default '']"
+			doc:name="Set AssignmentNumber" doc:id="bapi-ei-assignmentnumber-001" />
+		<set-variable variableName="personId" value="#[payload.personId default '']"
+			doc:name="Set PersonId" doc:id="bapi-ei-personid-001" />
+		<set-variable variableName="employeePayload" value="#[payload]"
+			doc:name="Save Employee Payload" doc:id="bapi-ei-save-payload-001" />
+		<logger level="INFO" doc:name="Timing: SAPI-Oracle" doc:id="bapi-ei-timing-sapi-oracle-001"
+			message='#["TIMING | " ++ flow.name ++ " | SAPI-Oracle employee done | step=" ++ ((now() - vars.stepStart) as Number {unit: "milliseconds"}) as String ++ "ms | total=" ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms"]' />
+		<set-variable variableName="stepStart" value="#[now()]" doc:name="Reset stepStart" doc:id="bapi-ei-stepstart-sub-001" />
+
+		<!-- Consulta de suplentes (rol SUPLENTE); el rol LIDER sale de managerFlag del SAPI-Oracle -->
+		<try doc:name="Try SAPI Vacaciones Substitutes" doc:id="bapi-ei-try-sapi-vac-001">
+			<http:request method="GET" doc:name="GET Substitute Check" doc:id="bapi-ei-get-substitute-001"
+				config-ref="HTTP_Request_SAPI_Vacaciones"
+				path="/employee/substitutes">
+				<http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+				<http:query-params><![CDATA[#[output application/java
+---
+{
+	"personId"    : vars.personId,
+	"existsOnly"  : "true"
+}]]]></http:query-params>
+			</http:request>
+			<error-handler>
+				<on-error-continue doc:name="Default substituteResponse on error" doc:id="bapi-ei-continue-sapi-vac-001">
+					<set-payload
+						value='#[output application/json --- { "pagination": { "total": 0 } }]'
+						doc:name="Default substituteResponse" doc:id="bapi-ei-default-substitute-001" />
+				</on-error-continue>
+			</error-handler>
+		</try>
+		<set-variable variableName="substituteResponse" value="#[payload]"
+			doc:name="Save substituteResponse" doc:id="bapi-ei-save-sub-001" />
+		<logger level="INFO" doc:name="Timing: Substitutes" doc:id="bapi-ei-timing-sapi-vac-001"
+			message='#["TIMING | " ++ flow.name ++ " | SAPI-Vacaciones substitutes done | step=" ++ ((now() - vars.stepStart) as Number {unit: "milliseconds"}) as String ++ "ms | total=" ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms"]' />
+
+		<!-- Roles de portal (portal_permisos, caché 2 min). Si falla, el perfil sigue sin roles de portal. -->
+		<try doc:name="Try Portal Access" doc:id="bapi-ei-portal-try-001">
+			<flow-ref name="bapi-load-portal-access-subflow" doc:name="Load Portal Access" doc:id="bapi-ei-portal-load-001" />
+			<error-handler>
+				<on-error-continue type="ANY" doc:name="Sin permisos de portal" doc:id="bapi-ei-portal-err-001">
+					<logger level="WARN" doc:id="bapi-ei-portal-warn-001"
+						message='#[output application/java --- "WARN | " ++ flow.name ++ " | no se pudieron leer permisos de portal | " ++ (error.description default "")]' />
+					<set-variable variableName="portalAccess" value="#[{ rol: null, permisos: [] }]" doc:name="Sin permisos" doc:id="bapi-ei-portal-empty-001" />
+				</on-error-continue>
+			</error-handler>
+		</try>
+		<ee:transform doc:name="Transform Message" doc:id="e7c409a4-ef4b-4e68-8141-48a42136d577" >
+			<ee:message >
+				<ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+var isSubstituto = (vars.substituteResponse.pagination.total default 0) > 0
+var substituteData = (vars.substituteResponse.data default [])[0]
+var isLider = (vars.employeePayload.managerFlag default false) == true
+var rolPortal = vars.portalAccess.rol default null
+// Roles efectivos del usuario de la sesión: los clientes (web y Colaborapp) pintan menús con esta lista.
+// La autorización real sigue en cada endpoint de bapi.
+---
+(vars.employeePayload - "managerFlag") ++ {
+    "roles"    : (["COLABORADOR"]
+                  ++ (if (isLider) ["LIDER"] else [])
+                  ++ (if (isSubstituto) ["SUPLENTE"] else [])
+                  ++ (if (rolPortal != null) [rolPortal as String] else [])) distinctBy $,
+    "permisos" : (vars.portalAccess.permisos default []) map ($ as String)
+} ++ (if (isSubstituto) {
+    "assignmentIdGerente" : substituteData.assignmentIdGerente default null,
+    "personIdGerente"     : substituteData.personIdGerente default null
+} else {})]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+		<logger level="INFO" doc:name="Timing: BAPI Total" doc:id="bapi-ei-timing-total-001"
+			message='#[output application/java --- "TIMING | " ++ flow.name ++ " | BAPI TOTAL done | " ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms | roles=" ++ ((payload.roles default []) joinBy ",")]' />
+
+		<!-- Guardado asíncrono del token de Firebase si viene en los headers -->
+		<choice doc:name="Check if Firebase Token exists" doc:id="bapi-ei-choice-firebase-001">
+			<when expression="#[vars.firebaseToken != null and vars.firebaseToken != '']">
+				<async doc:name="Async Save Firebase Token" doc:id="bapi-ei-async-firebase-001">
+					<logger level="INFO" doc:name="Log Async Start" doc:id="bapi-ei-log-async-001" message='#["Iniciando guardado asíncrono de token Firebase para numemp=" ++ vars.workerNumber]' />
+					<try doc:name="Try Save Token" doc:id="bapi-ei-try-save-token-001">
+						<http:request method="POST" doc:name="POST Device Token" doc:id="bapi-ei-post-device-001" config-ref="HTTP_Request_SAPI_Vacaciones" path="/devices">
+							<http:body><![CDATA[#[output application/json
+---
+{
+	"personId": vars.personId,
+	"numemp": vars.workerNumber as Number,
+	"firebaseToken": vars.firebaseToken,
+	"platform": vars.platform default "UNKNOWN"
+}]]]></http:body>
+						</http:request>
+						<error-handler>
+							<on-error-continue type="ANY">
+								<logger level="ERROR" doc:name="Log Async Error" doc:id="bapi-ei-log-async-error-001" message='#["Error al guardar token Firebase asíncronamente: " ++ error.description]' />
+							</on-error-continue>
+						</error-handler>
+					</try>
+				</async>
+			</when>
+		</choice>
+    </flow>
+</mule>

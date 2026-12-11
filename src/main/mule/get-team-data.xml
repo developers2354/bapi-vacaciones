@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/team/data?managerId=X&limit=N&offset=N
+        Retorna la lista de colaboradores del equipo de un gerente.
+        Listener propio (bypass APIKit) — mismo patrón que get-team-history, get-team-requests, etc.
+        Delega al SAPI Oracle GET /team/data
+
+        Parámetros aceptados (soporta ambos nombres para compatibilidad):
+          - managerId    | p_manager_id
+          - departmentId | p_department_id
+          - limit        | p_limit
+          - offset       | p_offset
+          - month        | p_mes
+          - year         | p_anio
+          - query        | p_query
+          - assignmentId (opcional): con managerId y offset 0, agrega a la lista las solicitudes
+            escaladas a ese gerente como N+2 (RF27), con el mismo formato y escalada=true.
+    -->
+    <!-- Flujo de negocio SIN listener: lo enruta APIKit desde bapi-vacaciones.xml
+         vía el flujo 'get:\team\data:bapi-vacaciones-config'. La respuesta y el
+         manejo de errores los hace el listener único del flujo *-main. -->
+    <flow name="bapi-get-team-data-flow" doc:id="bapi-get-team-data-001">
+        <!-- Seguridad: equipo propio, de un gerente al que suple o de un departamento de su jerarquía (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-td-ctx-001" />
+        <set-variable variableName="targetPersonId" value="#[attributes.queryParams.managerId default (attributes.queryParams.p_manager_id default '')]" doc:name="Gerente" doc:id="bapi-td-target-001" />
+        <set-variable variableName="targetDepartmentId" doc:name="Departamento (si no hay gerente)" doc:id="bapi-td-dept-001"
+            value="#[if (isEmpty(vars.targetPersonId)) (attributes.queryParams.departmentId default (attributes.queryParams.p_department_id default '')) else '']" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-td-relation-001" />
+
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="bapi-var-td-startdate-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-log-start-team-data-001"
+            message='#["Executing | " ++ flow.name ++ " | managerId=" ++ (attributes.queryParams.managerId default (attributes.queryParams.p_manager_id default "")) ++ " | departmentId=" ++ (attributes.queryParams.departmentId default (attributes.queryParams.p_department_id default "")) ++ " | month=" ++ (attributes.queryParams.month default (attributes.queryParams.p_mes default "")) ++ " | year=" ++ (attributes.queryParams.year default (attributes.queryParams.p_anio default ""))]' />
+
+        <!-- Soporta ambos nombres: managerId | p_manager_id -->
+        <set-variable variableName="managerId"
+            value="#[attributes.queryParams.managerId default (attributes.queryParams.p_manager_id default '')]"
+            doc:name="Set managerId" doc:id="bapi-var-team-data-managerid-001" />
+        <!-- Soporta ambos nombres: limit | p_limit -->
+        <!-- Tope 500 por página (la web pide lotes de 500): evita que un cliente pida todo el equipo de un jalón -->
+        <set-variable variableName="limit"
+            value="#[output application/java --- do { var n = (attributes.queryParams.limit default (attributes.queryParams.p_limit default '30')) as Number default 30 --- (if (n &gt; 500) 500 else if (n &lt; 1) 30 else n) as String }]"
+            doc:name="Set limit" doc:id="bapi-var-team-data-limit-001" />
+        <!-- Soporta ambos nombres: departmentId | p_department_id -->
+        <set-variable value="#[attributes.queryParams.departmentId default (attributes.queryParams.p_department_id default '')]"
+            doc:name="Set departmentId" doc:id="6234dddb-bdf9-4845-8d10-c1d0aedd2d10" variableName="departmentId"/>
+        <!-- Soporta ambos nombres: offset | p_offset -->
+        <set-variable variableName="offset"
+            value="#[attributes.queryParams.offset default (attributes.queryParams.p_offset default '0')]"
+            doc:name="Set offset" doc:id="bapi-var-team-data-offset-001" />
+        <!-- Soporta ambos nombres: month | p_mes -->
+        <set-variable variableName="month"
+            value="#[attributes.queryParams.month default (attributes.queryParams.p_mes default '')]"
+            doc:name="Set month" doc:id="bapi-var-team-data-month-001" />
+        <!-- Soporta ambos nombres: year | p_anio -->
+        <set-variable variableName="year"
+            value="#[attributes.queryParams.year default (attributes.queryParams.p_anio default '')]"
+            doc:name="Set year" doc:id="bapi-var-team-data-year-001" />
+        <!-- Soporta ambos nombres: query | p_query → búsqueda por nombre o número de empleado -->
+        <set-variable variableName="query"
+            value="#[attributes.queryParams.query default (attributes.queryParams.p_query default '')]"
+            doc:name="Set query" doc:id="bapi-var-team-data-query-001" />
+
+        <!-- Tiempo inicio llamada a SAPI Oracle -->
+        <set-variable variableName="startSapiCall" value="#[(now() as DateTime)]"
+            doc:name="Set startSapiCall" doc:id="bapi-var-td-start-sapi-001" />
+
+        <!-- RF27: con assignmentId del gerente se consultan en paralelo sus solicitudes escaladas (N+2) -->
+        <set-variable variableName="managerAssignmentId" value="#[trim((attributes.queryParams.assignmentId default '') as String)]"
+            doc:name="Set managerAssignmentId" doc:id="bapi-var-team-data-asg-001" />
+        <choice doc:name="¿Incluir escaladas?" doc:id="bapi-td-esc-choice-001">
+            <when expression="#[!isEmpty(vars.managerId) and isEmpty(vars.departmentId) and (vars.managerAssignmentId matches /^\d+$/) and ((vars.offset as String) == '0')]">
+                <scatter-gather doc:name="Equipo + escaladas" doc:id="bapi-td-esc-sg-001">
+                    <route>
+                        <flow-ref name="bapi-team-data-sapi-subflow" doc:name="Equipo" doc:id="bapi-td-esc-team-001" />
+                    </route>
+                    <route>
+                        <try doc:name="Try escaladas" doc:id="bapi-td-esc-try-001">
+                            <http:request method="GET" doc:name="GET escalated SAPI Oracle" doc:id="bapi-td-esc-request-001"
+                                config-ref="HTTP_Request_SAPI_Oracle" path="/vacations/escalated">
+                                <http:headers><![CDATA[#[output application/java --- { "x-trace-id": vars.traceId default correlationId, "Referer": "local" }]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java --- { "personId": vars.managerId as String, "assignmentId": vars.managerAssignmentId }]]]></http:query-params>
+                            </http:request>
+                            <error-handler>
+                                <on-error-continue type="ANY" doc:name="Sin escaladas" doc:id="bapi-td-esc-err-001">
+                                    <logger level="WARN" doc:name="WARN escaladas" doc:id="bapi-td-esc-warn-001"
+                                        message='#[output application/java --- "RF27 WARN | team/data sin escaladas | managerId=" ++ (vars.managerId as String) ++ " | " ++ (error.description default "")]' />
+                                    <set-payload value="#[[]]" doc:name="[]" doc:id="bapi-td-esc-empty-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                    </route>
+                </scatter-gather>
+                <ee:transform doc:name="Equipo ++ escaladas" doc:id="bapi-td-esc-merge-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import startsWith from dw::core::Strings
+import some from dw::core::Arrays
+var team = payload."0".payload
+var escalated = (payload."1".payload default []) as Array
+var teamRows = (team.data.response default []) as Array
+var teamIds = teamRows map ($.personId as String)
+// legalEntityId de la escalada: el de Oracle; si no viene, el de su jefe directo (fila del equipo) o el del equipo
+fun legalEntityOf(e) = if (!isEmpty(e.employeeLegalEntityId)) e.employeeLegalEntityId as String
+    else ((teamRows filter (($.personId as String) == (e.managerPersonId default "") as String))[0].legalEntityId
+          default teamRows[0].legalEntityId default null)
+// Mismo criterio que el SQL de team/data: el texto inicia el número, el nombre completo o alguna palabra del nombre
+var q = lower(trim((vars.query default "") as String))
+fun matchesQuery(e) = isEmpty(q)
+    or startsWith((e.employeeNumber default "") as String, q)
+    or startsWith(lower((e.employeeName default "") as String), q)
+    or ((lower((e.employeeName default "") as String) splitBy " ") some ((w) -> startsWith(w, q)))
+// Filtro de mes: la solicitud se traslapa con el mes/año pedido
+var m = if (isEmpty(vars.month)) 0 else (vars.month as Number)
+var y = if (isEmpty(vars.year)) 0 else (vars.year as Number)
+var monthStart = if (m > 0 and y > 0) (y as String ++ "-" ++ (m as String {format: "00"}) ++ "-01") as Date else null
+var monthEnd = if (monthStart != null) (monthStart + |P1M| - |P1D|) else null
+fun matchesMonth(e) = monthStart == null
+    or ((e.startDate as Date) <= monthEnd and (e.endDate as Date) >= monthStart)
+var escalatedRows = ((escalated filter (matchesQuery($) and matchesMonth($) and !(teamIds contains ($.employeePersonId as String))))
+    distinctBy $.employeePersonId) map ((e) -> {
+        personId         : e.employeePersonId as String,
+        displayName      : upper((e.employeeName default "") as String),
+        workerNumber     : (e.employeeNumber default "") as String,
+        tienePendientes  : true,
+        colorLetra       : "#FFFF00",
+        colorEmpalmado   : null,
+        assignmentId     : e.employeeAssignmentId default null,
+        assignmentNumber : if (isEmpty(e.employeeNumber)) null else "E" ++ (e.employeeNumber as String),
+        nomEstatus       : "Pendiente",
+        legalEntityId    : legalEntityOf(e),
+        employeeCategory : null,
+        escalada         : true,
+        managerName      : e.managerName default null
+    })
+var rows = teamRows ++ escalatedRows
+---
+{
+    data: ((team.data default {}) - "response") ++ { response: rows },
+    meta: ((team.meta default {}) - "count") ++ { count: sizeOf(rows) }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <flow-ref name="bapi-team-data-sapi-subflow" doc:name="Equipo" doc:id="bapi-td-team-001" />
+            </otherwise>
+        </choice>
+
+        <!-- Seguridad: nunca se regresa al propio usuario (un suplente no se ve ni se autoriza a sí mismo).
+             Aplica a Solicitudes, búsqueda y Calendario de equipo (web y Colaborapp). -->
+        <ee:transform doc:name="Sin el propio usuario" doc:id="bapi-td-no-self-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var me = (vars.callerCtx.personId default "") as String
+var rows = (payload.data.response default []) as Array
+var kept = rows filter ((($.personId default "") as String) != me)
+var removed = sizeOf(rows) - sizeOf(kept)
+---
+if (removed == 0) payload
+else payload update {
+    case .data.response -> kept
+    case .meta.count -> ((payload.meta.count default sizeOf(rows)) as Number) - removed
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Log tiempo de llamada a SAPI Oracle y tiempo total en BAPI -->
+        <logger level="INFO" doc:name="LOG Tiempo SAPI Oracle"
+            doc:id="bapi-log-td-sapi-time-001"
+            message='#[%dw 2.0
+output application/java
+var sapiMs = ((now() as DateTime) - vars.startSapiCall) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}
+var param = if (vars.managerId != "" and vars.managerId != null) "managerId=" ++ vars.managerId
+            else "departmentId=" ++ vars.departmentId
+---
+"[TIMING] " ++ flow.name ++ " | SAPI Oracle response | " ++ param ++ " | sapi_oracle=" ++ sapiMs as String ++ "ms | total_bapi=" ++ totalMs as String ++ "ms"]' />
+
+    </flow>
+
+    <!-- Llamada a SAPI Oracle /team/data con los parámetros ya normalizados en vars -->
+    <sub-flow name="bapi-team-data-sapi-subflow" doc:id="bapi-td-sapi-subflow-001">
+        <try doc:name="Try SAPI Oracle Team Data" doc:id="bapi-try-team-data-001">
+            <http:request doc:name="GET Team Data SAPI Oracle" doc:id="bapi-sapi-team-data-001"
+                config-ref="HTTP_Request_SAPI_Oracle"
+                path="/team/data">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[%dw 2.0
+output application/java
+// Solo incluir params con valor: en sapi-oracle, APIKit valida los tipos del RAML
+// (month/year son integer) y rechaza "" como inválido.
+---
+{
+	"managerId" : vars.managerId,
+	"limit"     : vars.limit,
+	"offset"    : vars.offset
+}
+++ (if ((vars.departmentId default "") != "") { "departmentId" : vars.departmentId } else {})
+++ (if ((vars.month        default "") != "") { "month"        : vars.month        } else {})
+++ (if ((vars.year         default "") != "") { "year"         : vars.year         } else {})
+++ (if ((vars.query        default "") != "") { "query"        : vars.query        } else {})]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Downstream service unavailable: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Downstream service timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+    </sub-flow>
+</mule>

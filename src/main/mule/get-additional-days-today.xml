@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        BAPI - GET /api/v1/employee/additional-days/today?numEmpleado=X
+        Proxy hacia SAPI-Vacaciones (guard PARTE 22): ¿ya hubo asignación de días adicionales
+        HOY (día MX) para esa persona? Lo usa el XAPI antes de llamar a Oracle.
+        Retorna raw: { "allowed": bool, "count": N, "ultima_asignacion": "..." }
+    -->
+    <flow name="bapi-get-additional-days-today-flow" doc:id="bapi-addtoday-flow-001">
+
+        <http:listener
+            path="/api/v1/employee/additional-days/today"
+            allowedMethods="GET"
+            config-ref="api-httpListenerConfig"
+            doc:name="GET Additional Days Today Listener"
+            doc:id="bapi-listener-addtoday-001">
+            <http:response statusCode="200">
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+        <!-- Seguridad: consulta propia o de su equipo (security/caller-context.xml) -->
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-addtoday-ctx-001" />
+        <!-- numEmpleado es el personId del colaborador (llave del log de días adicionales; ver xapi post-additional-days) -->
+        <set-variable variableName="targetPersonId" value="#[attributes.queryParams.numEmpleado default '']" doc:name="Objetivo" doc:id="bapi-addtoday-tid-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Relación con el objetivo?" doc:id="bapi-addtoday-relation-001" />
+
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="bapi-addtoday-log-001"
+            message='#["Executing | " ++ flow.name ++ " | numEmpleado=" ++ (attributes.queryParams.numEmpleado default "")]' />
+
+        <try doc:name="Try SAPI Call" doc:id="bapi-addtoday-try-001">
+            <http:request method="GET"
+                doc:name="GET Additional Days Today SAPI"
+                doc:id="bapi-sapi-addtoday-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/additional-days/today">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Referer"         : "local",
+    "Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "numEmpleado" : attributes.queryParams.numEmpleado default ""
+}]]]></http:query-params>
+            </http:request>
+
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['SAPI-Vacaciones unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['SAPI-Vacaciones timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Save Response to Var" doc:id="bapi-addtoday-save-resp-001">
+            <ee:variables>
+                <ee:set-variable variableName="addTodayResponse"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="bapi-addtoday-log-002"
+            message='#["Completed | " ++ flow.name ++ " | allowed=" ++ (vars.addTodayResponse.data.response.allowed default "?") as String]' />
+    </flow>
+</mule>

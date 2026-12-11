@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+    <!-- Sin listener: enrutado por APIKit → post:\vacations\balance\add:application\json:bapi-vacaciones-config -->
+    <flow name="post-vacation-balance-add-flow">
+
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Add Vacation Balance"]' />
+        <!-- Seguridad: solo un jefe (o su suplente) otorga días a un colaborador de su jerarquía,
+             nunca a sí mismo (security/caller-context.xml). -->
+        <set-variable variableName="originalPayload" value="#[payload]" doc:name="Guardar request" doc:id="bapi-add-req-001" />
+        <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-add-ctx-001" />
+        <!-- El colaborador se identifica por personId (indexado). El personNumber para HDL lo resuelve
+             sapi-oracle desde Oracle (el número que muestra el portal es el worker_number y en altas
+             HCM no coincide con el PersonNumber que exige HDL). -->
+        <set-variable variableName="targetPersonId" value="#[vars.originalPayload.personId default '']" doc:name="Objetivo" doc:id="bapi-add-tid-001" />
+        <set-variable variableName="relationAllowSelf" value="#[false]" doc:name="No a sí mismo" doc:id="bapi-add-noself-001" />
+        <flow-ref name="bapi-assert-relation-subflow" doc:name="¿Es su colaborador?" doc:id="bapi-add-relation-001" />
+        <set-payload value="#[vars.originalPayload]" doc:name="Restore Payload" doc:id="bapi-add-restore-001" />
+        <try doc:name="Try" doc:id="d54764b4-779e-4058-939b-2c91ab598717" >
+            <http:request method="POST" doc:name="Request" doc:id="f8f7464b-0811-4b6b-beb8-7b4d386f55cb" config-ref="HTTP_Request_SAPI_Oracle" path="/vacations/balance/add">
+                <http:headers ><![CDATA[#[output application/java
+---
+{
+	"Referer" : "local",
+	"Content-Type" : "application/json",
+	"Accept-Language" : "en-US,en;q=0.9"
+}]]]></http:headers>
+            </http:request>
+                <error-handler>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+
+        <!-- El saldo del dueño cambió: se borra su caché de saldos (balances-cache.xml) -->
+        <set-variable variableName="balancesPersonId" value="#[vars.originalPayload.personId]" doc:name="Dueño (caché saldos)" doc:id="bapi-adddays-bal-owner-001" />
+        <flow-ref name="bapi-invalidate-balances-subflow" doc:name="Borrar caché de saldos" doc:id="bapi-adddays-bal-inv-001" />
+        <ee:transform doc:name="Transform Message" doc:id="da45253f-0b5b-4e6f-8255-b1f54e0676e7" >
+            <ee:message >
+                <ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="DEBUG" doc:name="Logger" doc:id="16a8fe39-547c-47d3-bb47-25ce01a44faf" message="Response -&gt; #[payload]" />
+    </flow>
+</mule>
