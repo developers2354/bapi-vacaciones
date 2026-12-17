@@ -265,6 +265,32 @@ output application/java
 					</ee:variables>
 				</ee:transform>
 			</on-error-propagate>
+			<!-- RF22 u otra funcionalidad apagada por Administración de Personal (feature-flags.xml) -->
+			<on-error-propagate type="APP:FEATURE_DISABLED" doc:name="On Error Feature Disabled (409)" doc:id="err-feature-disabled-bapi-001">
+				<ee:transform doc:name="Transform 409" doc:id="err-feature-disabled-bapi-002">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-016",
+	    "code": 4016,
+	    "title": "FEATURE_DISABLED",
+	    "message": error.description default "Esta funcionalidad está deshabilitada temporalmente.",
+	    "description": "Funcionalidad deshabilitada."
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{ "x-content-type-options": "nosniff", "cache-control": "no-cache", "x-frame-options": "SAMEORIGIN", "x-xss-protection": "1; mode=block" }]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
 			<on-error-propagate type="APP:PRECONDITION_FAILED" doc:name="On Error Precondition (412)" doc:id="err-412-bapi-001">
 				<ee:transform doc:name="Transform 412" doc:id="err-412-bapi-002">
 					<ee:message>
@@ -658,6 +684,15 @@ output application/java
     </flow>
     <flow name="delete:\portal\permissions\(numEmpleado):bapi-vacaciones-config" doc:id="bapi-apikit-portal-del-001">
         <flow-ref name="bapi-delete-portal-permission-flow" doc:id="bapi-apikit-portal-del-ref-001"/>
+    </flow>
+    <flow name="get:\portal\workers\(numEmpleado):bapi-vacaciones-config" doc:id="bapi-apikit-portal-worker-001">
+        <flow-ref name="bapi-get-portal-worker-flow" doc:id="bapi-apikit-portal-worker-ref-001"/>
+    </flow>
+    <flow name="get:\portal\feature-flags:bapi-vacaciones-config" doc:id="bapi-apikit-ff-list-001">
+        <flow-ref name="bapi-get-feature-flags-flow" doc:id="bapi-apikit-ff-list-ref-001"/>
+    </flow>
+    <flow name="put:\portal\feature-flags\(clave):application\json:bapi-vacaciones-config" doc:id="bapi-apikit-ff-put-001">
+        <flow-ref name="bapi-put-feature-flag-flow" doc:id="bapi-apikit-ff-put-ref-001"/>
     </flow>
     <flow name="get:\catalog\departments:bapi-vacaciones-config" doc:id="bapi-apikit-catalog-dep-001">
         <flow-ref name="bapi-get-catalog-departments-flow" doc:id="bapi-apikit-catalog-dep-ref-001"/>

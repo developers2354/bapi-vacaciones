@@ -9,6 +9,10 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
              nunca a sí mismo (security/caller-context.xml). -->
         <set-variable variableName="originalPayload" value="#[payload]" doc:name="Guardar request" doc:id="bapi-add-req-001" />
         <flow-ref name="bapi-caller-context-subflow" doc:name="Caller Context" doc:id="bapi-add-ctx-001" />
+        <!-- RF22: Administración de Personal puede apagar la funcionalidad (feature-flags.xml).
+             Apagada (o ilegible) → 409 APP:FEATURE_DISABLED y NO se llama a Oracle. Bloquea web, Colaborapp y cualquier cliente. -->
+        <set-variable variableName="requiredFeature" value="DIAS_ADICIONALES" doc:name="Funcionalidad RF22" doc:id="bapi-add-feature-001" />
+        <flow-ref name="bapi-require-feature-enabled-subflow" doc:name="¿RF22 habilitado?" doc:id="bapi-add-feature-002" />
         <!-- El colaborador se identifica por personId (indexado). El personNumber para HDL lo resuelve
              sapi-oracle desde Oracle (el número que muestra el portal es el worker_number y en altas
              HCM no coincide con el PersonNumber que exige HDL). -->

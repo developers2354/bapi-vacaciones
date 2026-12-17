@@ -112,9 +112,21 @@ output application/java
 				</on-error-continue>
 			</error-handler>
 		</try>
+		<!-- Funcionalidades del portal (feature-flags.xml, caché 1 min). Si falla → {} y los clientes las tratan como apagadas. -->
+		<try doc:name="Try Feature Flags" doc:id="bapi-ei-ff-try-001">
+			<flow-ref name="bapi-load-feature-flags-subflow" doc:name="Load Feature Flags" doc:id="bapi-ei-ff-load-001" />
+			<error-handler>
+				<on-error-continue type="ANY" doc:name="Sin funcionalidades" doc:id="bapi-ei-ff-err-001">
+					<logger level="WARN" doc:id="bapi-ei-ff-warn-001"
+						message='#[output application/java --- "WARN | " ++ flow.name ++ " | no se pudieron leer las funcionalidades | " ++ (error.description default "")]' />
+					<set-variable variableName="featureFlags" value="#[[]]" doc:name="Sin funcionalidades" doc:id="bapi-ei-ff-empty-001" />
+				</on-error-continue>
+			</error-handler>
+		</try>
 		<ee:transform doc:name="Transform Message" doc:id="e7c409a4-ef4b-4e68-8141-48a42136d577" >
 			<ee:message >
 				<ee:set-payload ><![CDATA[%dw 2.0
+import camelize from dw::core::Strings
 output application/json
 var isSubstituto = (vars.substituteResponse.pagination.total default 0) > 0
 var substituteData = (vars.substituteResponse.data default [])[0]
@@ -128,7 +140,11 @@ var rolPortal = vars.portalAccess.rol default null
                   ++ (if (isLider) ["LIDER"] else [])
                   ++ (if (isSubstituto) ["SUPLENTE"] else [])
                   ++ (if (rolPortal != null) [rolPortal as String] else [])) distinctBy $,
-    "permisos" : (vars.portalAccess.permisos default []) map ($ as String)
+    "permisos" : (vars.portalAccess.permisos default []) map ($ as String),
+    // Interruptores globales (p. ej. DIAS_ADICIONALES → diasAdicionales). Web y Colaborapp ocultan opciones apagadas.
+    "funcionalidades" : { ((vars.featureFlags default []) map {
+        (camelize(lower($.clave as String))) : ($.habilitado default false) as Boolean
+    }) }
 } ++ (if (isSubstituto) {
     "assignmentIdGerente" : substituteData.assignmentIdGerente default null,
     "personIdGerente"     : substituteData.personIdGerente default null

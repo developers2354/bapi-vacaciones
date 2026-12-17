@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+    <!--
+        BAPI - Funcionalidades del portal (feature flags, Fase 3)
+          GET /api/v1/portal/feature-flags          → [ { clave, habilitado, descripcion, actualizadoPor, updatedAt } ]  (FEATURE_FLAGS_WRITE)
+          PUT /api/v1/portal/feature-flags/{clave}  → prende/apaga. Body: { habilitado: boolean }                       (FEATURE_FLAGS_WRITE)
+
+        Uso interno:
+          bapi-require-feature-enabled-subflow (vars.requiredFeature) → APP:FEATURE_DISABLED (409) si está apagada.
+            · DIAS_ADICIONALES (RF22): post-additional-days.xml. Bloquea web, Colaborapp y cualquier cliente.
+          bapi-load-feature-flags-subflow → vars.featureFlags (get-employee-info.xml lo publica como "funcionalidades").
+
+        Reglas:
+          - Falla CERRADO: si no se puede leer el flag (o la clave no existe) la funcionalidad cuenta como apagada.
+          - Caché Feature_Flags_Store de 1 min (clave única "ALL"); se borra en cada PUT.
+          - actualizadoPor = número de empleado del usuario de la sesión (nunca del body).
+    -->
+
+    <os:object-store name="Feature_Flags_Store" doc:name="Feature Flags Store" doc:id="bapi-os-feature-flags-001"
+        maxEntries="10" entryTtl="1" entryTtlUnit="MINUTES" persistent="false" />
+
+    <!-- ── GET /portal/feature-flags (pantalla de administración; sin caché) ── -->
+    <flow name="bapi-get-feature-flags-flow" doc:id="bapi-ff-list-001">
+        <set-variable variableName="requiredPermission" value="FEATURE_FLAGS_WRITE" doc:name="Set requiredPermission" doc:id="bapi-ff-list-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Permission" doc:id="bapi-ff-list-authz-001" />
+        <flow-ref name="bapi-sapi-get-feature-flags-subflow" doc:name="GET feature-flags" doc:id="bapi-ff-list-get-001" />
+        <ee:transform doc:name="Pass-through List" doc:id="bapi-ff-list-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+if (vars.featureFlags is Array) vars.featureFlags else []]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ── PUT /portal/feature-flags/{clave} ── -->
+    <flow name="bapi-put-feature-flag-flow" doc:id="bapi-ff-put-001">
+        <set-variable variableName="featureClave" value="#[upper((attributes.uriParams.clave default '') as String)]" doc:name="Set featureClave" doc:id="bapi-ff-put-clave-001" />
+        <set-variable variableName="featureBody" value="#[payload default {}]" doc:name="Save Body" doc:id="bapi-ff-put-body-001" />
+        <set-variable variableName="requiredPermission" value="FEATURE_FLAGS_WRITE" doc:name="Set requiredPermission" doc:id="bapi-ff-put-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Permission" doc:id="bapi-ff-put-authz-001" />
+        <choice doc:name="¿Request válido?" doc:id="bapi-ff-put-choice-001">
+            <when expression="#[!(vars.featureClave matches /^[A-Z][A-Z0-9_]{1,49}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="clave inválida." doc:name="Raise Bad Clave" doc:id="bapi-ff-put-400-001" />
+            </when>
+            <when expression="#[!(vars.featureBody is Object) or !(vars.featureBody.habilitado is Boolean)]">
+                <raise-error type="APP:BAD_REQUEST" description="habilitado es obligatorio (true o false)." doc:name="Raise Bad Body" doc:id="bapi-ff-put-400-002" />
+            </when>
+        </choice>
+        <try doc:name="Try SAPI Put" doc:id="bapi-ff-put-try-001">
+            <http:request method="PUT" doc:name="PUT feature-flags/{clave}" doc:id="bapi-ff-put-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="#['/feature-flags/' ++ vars.featureClave]">
+                <http:body><![CDATA[#[output application/json
+---
+{
+    habilitado     : vars.featureBody.habilitado as Boolean,
+    actualizadoPor : vars.caller.workerNumber
+}]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId, "Content-Type": "application/json" }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="#['La funcionalidad ' ++ vars.featureClave ++ ' no existe.']" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <flow-ref name="bapi-evict-feature-flags-subflow" doc:name="Evict Cache" doc:id="bapi-ff-put-evict-001" />
+        <logger level="INFO" doc:name="Logger Changed" doc:id="bapi-ff-put-log-001"
+            message='#[output application/java --- "PORTAL FUNCIONALIDADES | clave=" ++ vars.featureClave ++ " | habilitado=" ++ (vars.featureBody.habilitado as String) ++ " | por=" ++ vars.caller.workerNumber]' />
+        <ee:transform doc:name="Pass-through" doc:id="bapi-ff-put-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ═══ Sub-flows ═══ -->
+
+    <!-- Carga los flags (caché 1 min) en vars.featureFlags (Array). No toca el payload. Propaga errores (falla cerrado). -->
+    <sub-flow name="bapi-load-feature-flags-subflow" doc:id="bapi-ff-load-001">
+        <try doc:name="Try Cache" doc:id="bapi-ff-load-try-001">
+            <os:retrieve key="ALL" objectStore="Feature_Flags_Store" target="featureFlags" doc:name="Retrieve Cached Flags" doc:id="bapi-ff-load-os-get-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Not Cached" doc:id="bapi-ff-load-miss-001">
+                    <flow-ref name="bapi-sapi-get-feature-flags-subflow" doc:name="GET feature-flags" doc:id="bapi-ff-load-get-001" />
+                    <os:store key="ALL" objectStore="Feature_Flags_Store" failIfPresent="false" doc:name="Cache Flags" doc:id="bapi-ff-load-os-put-001">
+                        <os:value><![CDATA[#[output application/java --- vars.featureFlags]]]></os:value>
+                    </os:store>
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <!-- Exige que una funcionalidad esté prendida. Entrada: vars.requiredFeature (clave, p. ej. DIAS_ADICIONALES) -->
+    <sub-flow name="bapi-require-feature-enabled-subflow" doc:id="bapi-ff-require-001">
+        <flow-ref name="bapi-load-feature-flags-subflow" doc:name="Load Flags" doc:id="bapi-ff-require-load-001" />
+        <choice doc:name="¿Funcionalidad prendida?" doc:id="bapi-ff-require-choice-001">
+            <when expression="#[%dw 2.0
+var flag = ((vars.featureFlags default []) filter ((f) -> (f.clave default '') == vars.requiredFeature))[0]
+---
+!((flag.habilitado default false) as Boolean)]">
+                <logger level="WARN" doc:name="Logger Disabled" doc:id="bapi-ff-require-log-001"
+                    message='#[output application/java --- "FUNCIONALIDAD DESHABILITADA | clave=" ++ (vars.requiredFeature default "") ++ " | caller=" ++ (vars.caller.workerNumber default "?")]' />
+                <raise-error type="APP:FEATURE_DISABLED" doc:name="Raise Feature Disabled" doc:id="bapi-ff-require-409-001"
+                    description="#[%dw 2.0
+var mensajes = { DIAS_ADICIONALES: 'La asignación de días adicionales está deshabilitada por Administración de Personal.' }
+---
+mensajes[vars.requiredFeature default ''] default 'Esta funcionalidad está deshabilitada temporalmente.']" />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- GET sapi-vacaciones /feature-flags → vars.featureFlags (sin caché) -->
+    <sub-flow name="bapi-sapi-get-feature-flags-subflow" doc:id="bapi-ff-sapi-get-001">
+        <try doc:name="Try SAPI Vacaciones" doc:id="bapi-ff-sapi-get-try-001">
+            <http:request method="GET" doc:name="GET feature-flags" doc:id="bapi-ff-sapi-get-request-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones" path="/feature-flags" target="featureFlags">
+                <http:headers><![CDATA[#[output application/java
+---
+{ "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <set-variable variableName="featureFlags" doc:name="Normalize" doc:id="bapi-ff-sapi-get-norm-001"
+            value="#[%dw 2.0 output application/java --- if (vars.featureFlags is Array) (vars.featureFlags map { clave: $.clave as String, habilitado: ($.habilitado default false) as Boolean, descripcion: $.descripcion, actualizadoPor: $.actualizadoPor, updatedAt: $.updatedAt }) else []]" />
+    </sub-flow>
+
+    <!-- Borra la caché de flags para que el cambio aplique de inmediato (en este worker) -->
+    <sub-flow name="bapi-evict-feature-flags-subflow" doc:id="bapi-ff-evict-001">
+        <try doc:name="Try Evict" doc:id="bapi-ff-evict-try-001">
+            <os:remove key="ALL" objectStore="Feature_Flags_Store" doc:name="Remove Flags Cache" doc:id="bapi-ff-evict-remove-001" />
+            <error-handler>
+                <on-error-continue type="OS:KEY_NOT_FOUND" logException="false" doc:name="Not Cached" doc:id="bapi-ff-evict-nf-001">
+                    <logger level="DEBUG" doc:id="bapi-ff-evict-log-001" message="Feature flags cache: sin entrada" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+</mule>

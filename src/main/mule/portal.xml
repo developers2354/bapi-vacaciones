@@ -11,18 +11,22 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
 
     <!--
-        BAPI - Portal de administración: acceso y permisos de Liquidaciones (Fase 2)
-          GET    /api/v1/portal/permissions                 → registros LIQUIDACIONES activos      (TERMINATION_GRANTS_WRITE)
-          PUT    /api/v1/portal/permissions/{numEmpleado}   → alta/actualización LIQUIDACIONES     (TERMINATION_GRANTS_WRITE)
-          DELETE /api/v1/portal/permissions/{numEmpleado}   → baja LIQUIDACIONES                   (TERMINATION_GRANTS_WRITE)
+        BAPI - Portal de administración: permisos del portal (Fase 2 / Fase 3)
+          GET    /api/v1/portal/workers/{numEmpleado}       → busca al colaborador en Oracle (nombre, puesto) + permiso actual  (TERMINATION_GRANTS_WRITE)
+          GET    /api/v1/portal/permissions                 → registros activos (LIQUIDACIONES y ADMIN_PERSONAL)               (TERMINATION_GRANTS_WRITE)
+          PUT    /api/v1/portal/permissions/{numEmpleado}   → alta/actualización. Body: { rol?, puedeVerBajas? }               (TERMINATION_GRANTS_WRITE)
+          DELETE /api/v1/portal/permissions/{numEmpleado}   → baja lógica                                                       (TERMINATION_GRANTS_WRITE)
 
         El rol y los permisos del usuario de la sesión se entregan en GET /employee/{num}
         (roles[], permisos[]; get-employee-info.xml).
 
         Reglas (seguridad):
           - Identidad SOLO desde x-caller-email (lo pone xapi a partir del token).
-          - Por API solo se gestiona el rol LIQUIDACIONES; ADMIN_PERSONAL solo por base de datos.
+          - rol: LIQUIDACIONES (default) o ADMIN_PERSONAL. Un ADMIN_PERSONAL siempre ve bajas.
           - Nadie puede modificar sus propios permisos.
+          - El portal nunca se queda sin administradores: lo impide la BD (trigger PORTAL_ULTIMO_ADMIN → 409).
+          - nombrePersona / personId se resuelven en Oracle (lo que mande el cliente se ignora);
+            si el número no existe en Oracle → 404 y no se guarda nada.
           - otorgadoPor = número de empleado del usuario de la sesión (nunca del body).
     -->
 
@@ -36,9 +40,6 @@ http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/cu
                 <http:headers><![CDATA[#[output application/java
 ---
 { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
-                <http:query-params><![CDATA[#[output application/java
----
-{ "rol": "LIQUIDACIONES" }]]]></http:query-params>
             </http:request>
             <error-handler>
                 <on-error-propagate type="HTTP:CONNECTIVITY">
@@ -70,11 +71,11 @@ if (payload is Array) payload else []]]></ee:set-payload>
                 <ee:set-variable variableName="portalBodyError"><![CDATA[%dw 2.0
 output application/java
 var b = vars.portalBody
+var rol = if (b is Object) upper((b.rol default "LIQUIDACIONES") as String) else ""
 ---
 if (!(b is Object)) "El body debe ser un objeto JSON."
-else if (!(b.puedeVerBajas is Boolean)) "puedeVerBajas es obligatorio (true o false)."
-else if (b.nombrePersona != null and (!(b.nombrePersona is String) or sizeOf(b.nombrePersona as String) > 255)) "nombrePersona debe ser texto de máximo 255 caracteres."
-else if (b.personId != null and !((b.personId as String) matches /^\d{1,50}$/)) "personId debe ser numérico."
+else if (!(["LIQUIDACIONES", "ADMIN_PERSONAL"] contains rol)) "rol debe ser LIQUIDACIONES o ADMIN_PERSONAL."
+else if (rol == "LIQUIDACIONES" and !(b.puedeVerBajas is Boolean)) "puedeVerBajas es obligatorio (true o false)."
 else null]]></ee:set-variable>
             </ee:variables>
         </ee:transform>
@@ -83,18 +84,23 @@ else null]]></ee:set-variable>
                 <raise-error type="APP:BAD_REQUEST" description="#[vars.portalBodyError]" doc:name="Raise Bad Request" doc:id="bapi-portal-put-400-001" />
             </when>
         </choice>
+        <set-variable variableName="portalRol" value="#[upper((vars.portalBody.rol default 'LIQUIDACIONES') as String)]" doc:name="Set portalRol" doc:id="bapi-portal-put-rol-001" />
+        <set-variable variableName="portalBajas" value="#[if (vars.portalRol == 'ADMIN_PERSONAL') true else (vars.portalBody.puedeVerBajas as Boolean)]" doc:name="Set portalBajas" doc:id="bapi-portal-put-bajas-001" />
+
+        <!-- El colaborador debe existir en Oracle; nombre y personId salen de ahí (no del cliente) -->
+        <set-variable variableName="portalWorkerNum" value="#[vars.portalTargetNum]" doc:name="Set portalWorkerNum" doc:id="bapi-portal-put-wnum-001" />
+        <flow-ref name="bapi-portal-lookup-worker-subflow" doc:name="Lookup Worker (Oracle)" doc:id="bapi-portal-put-lookup-001" />
 
         <try doc:name="Try SAPI Put" doc:id="bapi-portal-put-try-001">
             <http:request method="PUT" doc:name="PUT portal/permissions/{n}" doc:id="bapi-portal-put-request-001"
                 config-ref="HTTP_Request_SAPI_Vacaciones" path="#['/portal/permissions/' ++ vars.portalTargetNum]">
                 <http:body><![CDATA[#[output application/json
-var b = vars.portalBody
 ---
 {
-    rol           : "LIQUIDACIONES",
-    puedeVerBajas : b.puedeVerBajas as Boolean,
-    nombrePersona : b.nombrePersona default null,
-    personId      : b.personId default null,
+    rol           : vars.portalRol,
+    puedeVerBajas : vars.portalBajas,
+    nombrePersona : vars.portalWorker.nombre,
+    personId      : vars.portalWorker.personId,
     otorgadoPor   : vars.caller.workerNumber
 }]]]></http:body>
                 <http:headers><![CDATA[#[output application/java
@@ -102,6 +108,9 @@ var b = vars.portalBody
 { "x-trace-id": vars.traceId default correlationId, "Content-Type": "application/json" }]]]></http:headers>
             </http:request>
             <error-handler>
+                <on-error-propagate when="#[((error.errorMessage.attributes.statusCode default 0) as Number) == 409]" doc:name="409 Último admin" doc:id="bapi-portal-put-409-001">
+                    <flow-ref name="bapi-portal-conflict-subflow" doc:name="Propagar 409" doc:id="bapi-portal-put-409-002" />
+                </on-error-propagate>
                 <on-error-propagate type="HTTP:CONNECTIVITY">
                     <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
                 </on-error-propagate>
@@ -112,7 +121,7 @@ var b = vars.portalBody
         </try>
         <flow-ref name="bapi-portal-evict-target-subflow" doc:name="Evict Cache" doc:id="bapi-portal-put-evict-001" />
         <logger level="INFO" doc:name="Logger Granted" doc:id="bapi-portal-put-log-001"
-            message='#[output application/java --- "PORTAL PERMISOS | ALTA/CAMBIO | destino=" ++ vars.portalTargetNum ++ " | otorgadoPor=" ++ vars.caller.workerNumber ++ " | puedeVerBajas=" ++ ((vars.portalBody.puedeVerBajas default false) as String)]' />
+            message='#[output application/java --- "PORTAL PERMISOS | ALTA/CAMBIO | destino=" ++ vars.portalTargetNum ++ " | otorgadoPor=" ++ vars.caller.workerNumber ++ " | rol=" ++ vars.portalRol ++ " | rolAnterior=" ++ ((vars.portalLookup.rol default "ninguno") as String) ++ " | puedeVerBajas=" ++ (vars.portalBajas as String)]' />
         <ee:transform doc:name="Pass-through" doc:id="bapi-portal-put-transform-001">
             <ee:message>
                 <ee:set-payload><![CDATA[%dw 2.0
@@ -135,6 +144,9 @@ payload]]></ee:set-payload>
 { "x-trace-id": vars.traceId default correlationId }]]]></http:headers>
             </http:request>
             <error-handler>
+                <on-error-propagate when="#[((error.errorMessage.attributes.statusCode default 0) as Number) == 409]" doc:name="409 Último admin" doc:id="bapi-portal-del-409-001">
+                    <flow-ref name="bapi-portal-conflict-subflow" doc:name="Propagar 409" doc:id="bapi-portal-del-409-002" />
+                </on-error-propagate>
                 <on-error-propagate type="HTTP:NOT_FOUND">
                     <raise-error type="APP:NOT_FOUND" description="#['El colaborador ' ++ vars.portalTargetNum ++ ' no tiene un permiso activo.']" />
                 </on-error-propagate>
@@ -164,7 +176,8 @@ payload]]></ee:set-payload>
           1. El caller debe tener TERMINATION_GRANTS_WRITE.
           2. numEmpleado numérico.
           3. No puede ser el propio caller.
-          4. El destino no puede ser ADMIN_PERSONAL (esos solo se gestionan por base de datos).
+          Deja en vars.portalLookup el permiso actual del destino (para el log).
+          (Desde Fase 3 un ADMIN_PERSONAL sí gestiona a otros administradores; el último lo protege la BD.)
     -->
     <sub-flow name="bapi-portal-guard-target-subflow" doc:id="bapi-portal-guard-001">
         <set-variable variableName="requiredPermission" value="TERMINATION_GRANTS_WRITE" doc:name="Set requiredPermission" doc:id="bapi-portal-guard-perm-001" />
@@ -179,11 +192,101 @@ payload]]></ee:set-payload>
         </choice>
         <set-variable variableName="portalLookupNum" value="#[vars.portalTargetNum]" doc:name="Set portalLookupNum" doc:id="bapi-portal-guard-num-001" />
         <flow-ref name="bapi-portal-sapi-get-access-subflow" doc:name="GET permisos destino" doc:id="bapi-portal-guard-get-001" />
-        <choice doc:name="¿Destino es admin?" doc:id="bapi-portal-guard-admin-001">
-            <when expression="#[(vars.portalLookup.rol default '') == 'ADMIN_PERSONAL']">
-                <raise-error type="APP:FORBIDDEN" description="Los administradores del portal solo se gestionan desde la base de datos." doc:name="Raise Admin Target" doc:id="bapi-portal-guard-403-001" />
+    </sub-flow>
+
+    <!-- ── GET /portal/workers/{numEmpleado}: busca al colaborador en Oracle para la pantalla de Permisos ── -->
+    <flow name="bapi-get-portal-worker-flow" doc:id="bapi-portal-worker-001">
+        <set-variable variableName="requiredPermission" value="TERMINATION_GRANTS_WRITE" doc:name="Set requiredPermission" doc:id="bapi-portal-worker-perm-001" />
+        <flow-ref name="bapi-require-portal-permission-subflow" doc:name="Require Permission" doc:id="bapi-portal-worker-authz-001" />
+        <set-variable variableName="portalWorkerNum" value="#[(attributes.uriParams.numEmpleado default '') as String]" doc:name="Set portalWorkerNum" doc:id="bapi-portal-worker-num-001" />
+        <flow-ref name="bapi-portal-lookup-worker-subflow" doc:name="Lookup Worker (Oracle)" doc:id="bapi-portal-worker-lookup-001" />
+        <set-variable variableName="portalLookupNum" value="#[vars.portalWorkerNum]" doc:name="Set portalLookupNum" doc:id="bapi-portal-worker-lnum-001" />
+        <flow-ref name="bapi-portal-sapi-get-access-subflow" doc:name="GET permiso actual" doc:id="bapi-portal-worker-access-001" />
+        <ee:transform doc:name="Format Worker" doc:id="bapi-portal-worker-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var acceso = vars.portalLookup default {}
+---
+vars.portalWorker ++ {
+    esUsuarioActual : vars.portalWorkerNum == vars.caller.workerNumber,
+    permisoActual   : if (acceso.rol == null) null
+                      else { rol: acceso.rol, permisos: (acceso.permisos default []) map ($ as String) }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!--
+        Busca al colaborador en Oracle (sapi-oracle GET /employee/{workerNumber}).
+        Entrada: vars.portalWorkerNum · Salida: vars.portalWorker { numEmpleado, personId, nombre, departamento, puesto }
+        sapi-oracle responde 200 con personId vacío cuando no hay coincidencias → APP:NOT_FOUND.
+        El número se valida ANTES de llamar (sapi-oracle arma el filtro q=WorkerNumber= por concatenación).
+    -->
+    <sub-flow name="bapi-portal-lookup-worker-subflow" doc:id="bapi-portal-lookup-001">
+        <choice doc:name="¿Número válido?" doc:id="bapi-portal-lookup-choice-001">
+            <when expression="#[!((vars.portalWorkerNum default '') matches /^\d{1,50}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="numEmpleado debe ser numérico." doc:name="Raise Bad Number" doc:id="bapi-portal-lookup-400-001" />
             </when>
         </choice>
+        <try doc:name="Try SAPI Oracle" doc:id="bapi-portal-lookup-try-001">
+            <http:request method="GET" sendBodyMode="NEVER" doc:name="GET employee/{n}" doc:id="bapi-portal-lookup-request-001"
+                config-ref="HTTP_Request_SAPI_Oracle" path="/employee/{workerNumber}" target="portalWorkerRaw">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+	"Referer"         : "local",
+	"Accept-Language" : "en-US,en;q=0.9",
+	"x-trace-id"      : vars.traceId default correlationId
+}]]]></http:headers>
+                <http:uri-params><![CDATA[#[output application/java
+---
+{ "workerNumber" : vars.portalWorkerNum }]]]></http:uri-params>
+                <http:query-params><![CDATA[#[output application/java
+---
+{ "includePhoto" : "false" }]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="#['No se encontró un colaborador activo con el número ' ++ vars.portalWorkerNum ++ '.']" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Downstream service unavailable: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Downstream service timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="¿Existe en Oracle?" doc:id="bapi-portal-lookup-choice-002">
+            <when expression="#[isEmpty((vars.portalWorkerRaw.personId default '') as String)]">
+                <raise-error type="APP:NOT_FOUND" description="#['No se encontró un colaborador activo con el número ' ++ vars.portalWorkerNum ++ '.']" doc:name="Raise Not Found" doc:id="bapi-portal-lookup-404-001" />
+            </when>
+        </choice>
+        <!-- Solo los datos que necesita la pantalla (sin foto ni antigüedad) -->
+        <set-variable variableName="portalWorker" doc:name="Set portalWorker" doc:id="bapi-portal-lookup-set-001"
+            value="#[output application/java --- {
+    numEmpleado  : vars.portalWorkerNum,
+    personId     : vars.portalWorkerRaw.personId as String,
+    nombre       : vars.portalWorkerRaw.name default null,
+    departamento : vars.portalWorkerRaw.department default null,
+    puesto       : vars.portalWorkerRaw.positionName default (vars.portalWorkerRaw.jobName default null)
+}]" />
+    </sub-flow>
+
+    <!-- 409 de sapi-vacaciones (último administrador). Mule lo entrega como MULE:UNKNOWN: se pasa tal cual
+         por el handler APP:DOWNSTREAM_ERROR de bapi-vacaciones.xml (mismo patrón que patch-vacation-update.xml). -->
+    <sub-flow name="bapi-portal-conflict-subflow" doc:id="bapi-portal-conflict-001">
+        <set-variable variableName="downstreamErrorBody" doc:name="Save Downstream Error" doc:id="bapi-portal-conflict-body-001"
+            value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> write(error.errorMessage.payload, &quot;application/json&quot;)).result) default '{}']" />
+        <set-variable variableName="downstreamHttpStatus" value="CONFLICT" doc:name="Save Downstream HTTP Status" doc:id="bapi-portal-conflict-status-001" />
+        <logger level="WARN" doc:name="Logger Conflict" doc:id="bapi-portal-conflict-log-001"
+            message='#[output application/java --- "PORTAL PERMISOS | 409 | destino=" ++ (vars.portalTargetNum default "") ++ " | por=" ++ (vars.caller.workerNumber default "?") ++ " | body=" ++ (vars.downstreamErrorBody default "")]' />
+        <raise-error type="APP:DOWNSTREAM_ERROR" description="#[error.description default 'Conflicto con el estado actual.']" doc:name="Raise Downstream" doc:id="bapi-portal-conflict-raise-001" />
     </sub-flow>
 
     <!-- Quita de la caché los permisos del destino para que el cambio aplique de inmediato -->

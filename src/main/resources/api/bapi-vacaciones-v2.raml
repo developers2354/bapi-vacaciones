@@ -1217,6 +1217,13 @@ types:
           body:
             application/json:
               type: ErrorResponse
+        409:
+          description: |
+            RF22 apagado por Administración de Personal (FEATURE_DISABLED, code 4016).
+            No se llama a Oracle.
+          body:
+            application/json:
+              type: ErrorResponse
         500:
           description: Error interno del servidor
           body:
@@ -2081,8 +2088,8 @@ types:
 /portal:
   /permissions:
     get:
-      displayName: Permisos de Liquidaciones
-      description: Registros LIQUIDACIONES activos. Requiere TERMINATION_GRANTS_WRITE.
+      displayName: Permisos del portal
+      description: Registros activos (LIQUIDACIONES y ADMIN_PERSONAL). Requiere TERMINATION_GRANTS_WRITE.
       (operationId): getPortalPermissions
       headers:
         x-caller-email:
@@ -2104,10 +2111,13 @@ types:
           type: string
           pattern: ^\d{1,50}$
       put:
-        displayName: Alta o cambio de permiso de Liquidaciones
+        displayName: Alta o cambio de permiso del portal
         description: |
-          Requiere TERMINATION_GRANTS_WRITE. El rol siempre queda LIQUIDACIONES y otorgadoPor
-          es el usuario de la sesión. 400 si es el propio usuario; 403 si el destino es ADMIN_PERSONAL.
+          Requiere TERMINATION_GRANTS_WRITE. rol LIQUIDACIONES (default) o ADMIN_PERSONAL
+          (un ADMIN_PERSONAL siempre ve bajas). Nombre y personId se resuelven en Oracle
+          (nombrePersona/personId del body se ignoran). otorgadoPor es el usuario de la sesión.
+          400 si es el propio usuario; 404 si el número no existe en Oracle;
+          409 si dejaría al portal sin administradores.
         (operationId): putPortalPermission
         headers:
           x-caller-email:
@@ -2117,7 +2127,13 @@ types:
           application/json:
             type: object
             properties:
-              puedeVerBajas: boolean
+              rol:
+                type: string
+                enum: [LIQUIDACIONES, ADMIN_PERSONAL]
+                required: false
+              puedeVerBajas:
+                type: boolean
+                required: false
               nombrePersona:
                 type: string
                 required: false
@@ -2126,7 +2142,7 @@ types:
                 type: string
                 required: false
             example: |
-              { "puedeVerBajas": true, "nombrePersona": "Nombre Apellido" }
+              { "rol": "LIQUIDACIONES", "puedeVerBajas": true }
         responses:
           200:
             body:
@@ -2140,9 +2156,17 @@ types:
             body:
               application/json:
                 type: ErrorResponse
+          404:
+            body:
+              application/json:
+                type: ErrorResponse
+          409:
+            body:
+              application/json:
+                type: ErrorResponse
       delete:
-        displayName: Baja de permiso de Liquidaciones
-        description: Requiere TERMINATION_GRANTS_WRITE. Mismas reglas que PUT. 404 si no tiene permiso activo.
+        displayName: Baja de permiso del portal
+        description: Requiere TERMINATION_GRANTS_WRITE. Mismas reglas que PUT. 404 si no tiene permiso activo; 409 si es el último administrador.
         (operationId): deletePortalPermission
         headers:
           x-caller-email:
@@ -2153,6 +2177,101 @@ types:
             body:
               application/json:
                 type: object
+          403:
+            body:
+              application/json:
+                type: ErrorResponse
+          404:
+            body:
+              application/json:
+                type: ErrorResponse
+          409:
+            body:
+              application/json:
+                type: ErrorResponse
+  /workers/{numEmpleado}:
+    uriParameters:
+      numEmpleado:
+        type: string
+        pattern: ^\d{1,50}$
+    get:
+      displayName: Buscar colaborador en Oracle (pantalla de Permisos)
+      description: |
+        Requiere TERMINATION_GRANTS_WRITE. Devuelve nombre, departamento y puesto desde Oracle HCM
+        y el permiso actual del portal (null si no tiene). 404 si no existe.
+      (operationId): getPortalWorker
+      headers:
+        x-caller-email:
+          type: string
+          required: false
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                { "numEmpleado": "90000003", "personId": "300000012345678", "nombre": "Nombre Apellido", "departamento": "Departamento", "puesto": "Puesto", "esUsuarioActual": false, "permisoActual": { "rol": "LIQUIDACIONES", "permisos": ["TERMINATIONS_READ"] } }
+        400:
+          body:
+            application/json:
+              type: ErrorResponse
+        403:
+          body:
+            application/json:
+              type: ErrorResponse
+        404:
+          body:
+            application/json:
+              type: ErrorResponse
+  /feature-flags:
+    get:
+      displayName: Funcionalidades del portal
+      description: Interruptores globales (p. ej. DIAS_ADICIONALES · RF22). Requiere FEATURE_FLAGS_WRITE.
+      (operationId): getFeatureFlags
+      headers:
+        x-caller-email:
+          type: string
+          required: false
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                [ { "clave": "DIAS_ADICIONALES", "habilitado": true, "descripcion": "RF22 · Días adicionales", "actualizadoPor": "90000001", "updatedAt": "2026-12-17T10:00:00" } ]
+        403:
+          body:
+            application/json:
+              type: ErrorResponse
+    /{clave}:
+      uriParameters:
+        clave:
+          type: string
+          pattern: ^[A-Za-z][A-Za-z0-9_]{1,49}$
+      put:
+        displayName: Prender / apagar una funcionalidad
+        description: |
+          Requiere FEATURE_FLAGS_WRITE. actualizadoPor es el usuario de la sesión.
+          404 si la clave no existe (las claves solo se crean por SQL).
+        (operationId): putFeatureFlag
+        headers:
+          x-caller-email:
+            type: string
+            required: false
+        body:
+          application/json:
+            type: object
+            properties:
+              habilitado: boolean
+            example: |
+              { "habilitado": false }
+        responses:
+          200:
+            body:
+              application/json:
+                type: object
+          400:
+            body:
+              application/json:
+                type: ErrorResponse
           403:
             body:
               application/json:
